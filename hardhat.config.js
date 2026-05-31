@@ -10,6 +10,7 @@ module.exports = {
 				// runs: 100,
 			},
 			viaIR: true,
+			evmVersion: "cancun",
 		},
 	},
 	networks: {

@@ -348,6 +348,7 @@ This project is licensed under the [Mozilla Public License 2.0](https://opensour
 - **Website**: [qbitflow.app](https://qbitflow.app)
 - **Documentation**: [qbitflow.app/docs](https://qbitflow.app/docs)
 - **Issues**: [GitHub Issues](https://github.com/QBitFlow/qbitflow-evm-contracts/issues)
+- **Email**: support@qbitflow.app
 
 
 ## 🔮 Roadmap

@@ -26,8 +26,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	uint16 private constant FEE_DENOMINATOR = 10000;
 	uint32 private constant MIN_FREQUENCY = 7 days; // Minimum frequency for subscriptions (7 days). Maximum is 1 year (365 days) < uint32 max value
 	// uint32 private constant MIN_FREQUENCY = 10 minutes; // Minimum frequency for subscriptions (10 minutes). Maximum is 1 year (365 days) < uint32 max value
-	uint16 private constant MIN_FEE_FOR_CONTRACT_BPS = 75; // 0.75% minimum fee for contract
-	uint16 public constant MAX_FEE_BPS = 1000; // 10% maximum fee (for both contract and organization fees)
+	uint16 private constant MIN_FEE_FOR_CONTRACT_BPS = 50; // 0.50% minimum fee for contract
+	uint16 public constant MAX_FEE_PLATFORM_BPS = 1000; // 10% maximum fee (for the contract fee alone, without organization fee)
+	uint16 public constant MAX_FEE_ORGANIZATION_BPS = 5000; // 50% maximum fee for the organization fee 
 
 	address private owner;
 	address private cosigner;
@@ -212,7 +213,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		if (amount == 0) revert ZeroAmount();
 
 		// Validate fee percentages
-		if (feeBps > MAX_FEE_BPS || organizationFee.feeBps > MAX_FEE_BPS) revert InvalidFeePercentage();
+		if (feeBps > MAX_FEE_PLATFORM_BPS || organizationFee.feeBps > MAX_FEE_ORGANIZATION_BPS) revert InvalidFeePercentage();
 
 		if (feeBps < MIN_FEE_FOR_CONTRACT_BPS) {
 			feeBps = MIN_FEE_FOR_CONTRACT_BPS; // Enforce minimum fee percentage

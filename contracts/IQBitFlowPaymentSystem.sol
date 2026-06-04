@@ -8,6 +8,9 @@ pragma solidity ^0.8.28;
  */
 interface IQBitFlowPaymentSystem {
 
+	/// @dev Mode of settlement bound to a subscription at creation. Immutable.
+	enum SettleMode { Regular, X402, MerchantReport }
+
 	//////////////////// Errors \\\\\\\\\\\\\\\\\\\\
 
 
@@ -68,6 +71,71 @@ interface IQBitFlowPaymentSystem {
 
 	error InvalidSigner();
 
+	/**
+	 * @dev Error thrown when a nonce does not match the expected value (replay protection)
+	 */
+	error InvalidNonce();
+
+	/**
+	 * @dev Error thrown when trying to cancel a subscription whose next payment is overdue.
+	 *      Forces the user to either pay the period or use forceCancelSubscription.
+	 */
+	error CannotCancelOverdue();
+
+	/**
+	 * @dev Error thrown when two of the three fee recipients (platform owner, organization,
+	 *      referrer) collide. Prevents the operator from disguising a higher composite fee
+	 *      as several separate fees routed to the same wallet.
+	 */
+	error DuplicateFeeRecipient();
+
+	/**
+	 * @dev Error thrown when the referrer fee BPS exceeds MAX_FEE_REFERRER_BPS.
+	 */
+	error ReferrerFeePercentageTooHigh();
+
+
+	/**
+	 * @dev Error thrown when the organization fee BPS exceeds MAX_FEE_ORGANIZATION_BPS.
+	 */
+	error OrganizationFeePercentageTooHigh();
+
+	/**
+	 * @dev Error thrown when a subscription is created with a referrer whose deadline
+	 *      is already in the past.
+	 */
+	error InvalidReferrerDeadline();
+
+	/// @dev Settlement function called on a subscription with a different mode.
+	error WrongSettleMode();
+
+	/// @dev `block.timestamp < subscription.nextPaymentDue` — period not yet open for settlement.
+	error SettleTooEarly();
+
+	/// @dev x402 batch nonce range invalid: `firstNonce != nextNonce` or `lastNonce < firstNonce`.
+	error InvalidNonceRange();
+
+	/// @dev Receipt/report expiry has passed.
+	error PayloadExpired();
+
+	/// @dev User attestation on x402 batch root does not recover to the subscriber.
+	error UserAttestationInvalid();
+
+	/// @dev Merchant signature on a UsageReport invalid (ECDSA or EIP-1271).
+	error MerchantSignatureInvalid();
+
+	/// @dev Caller asserted `data.amount` doesn't match the report/receipt-set total.
+	error AmountMismatch();
+
+	/// @dev Gas refund params are invalid (gasPrice / gasUsed / tokenPriceInWei == 0).
+	error InvalidGasRefundParams();
+
+	/// @dev `gasUsed * gasPrice > MAX_GAS_REFUND_WEI` — the immutable hard ceiling fired.
+	error GasRefundExceedsCap();
+
+	/// @dev `updateMaxAmount`: `newMaxAmount > currentPaymentAmount * 3`.
+	error MaxIncreaseExceeded();
+
 
 
 
@@ -75,18 +143,45 @@ interface IQBitFlowPaymentSystem {
 	//////////////////// Fee management \\\\\\\\\\\\\\\\\\\\
 
     /**
-     * @dev Calculate fee amount based on the transaction amount
-     * @param amount The amount to calculate fee for
-	 * @param feeBps The fee percentage in basis points (bps) (100 bps = 1%)
-	 * @param organizationFee The organization fee details
-     * @return (uint256, uint256) The calculated owner fee and organization fee amounts
+     * @dev Calculate the three fee components (platform, organization, referrer).
+     *      The referrer's cut is taken from the platform's share (NOT from the merchant's),
+     *      so merchant and organization payouts are unaffected by the referrer.
+     * @param amount         The transaction amount to derive fees from
+     * @param feeBps         The platform fee percentage (BPS); subject to MIN/MAX_FEE_PLATFORM_BPS
+     * @param organizationFee The organization fee struct (zero feeBps disables it)
+     * @param referrerFee     The referrer fee struct (zero feeBps disables it)
+     * @param referrerActive  When false, no referrer payout regardless of feeBps (e.g. deadline expired)
+     * @return platformFee   Net amount that should be sent to the platform owner (after referrer cut)
+     * @return orgFeeAmount  Amount that should be sent to the organization
+     * @return referrerFeeAmount Amount that should be sent to the referrer
      */
-    function calculateFee(uint256 amount, uint16 feeBps, OrganizationFee calldata organizationFee) external pure returns (uint256, uint256);
+    function calculateFee(
+        uint256 amount,
+        uint16 feeBps,
+        OrganizationFee calldata organizationFee,
+        ReferrerFee calldata referrerFee
+    ) external pure returns (uint256 platformFee, uint256 orgFeeAmount, uint256 referrerFeeAmount);
 
 
 	struct OrganizationFee {
 		address organization; // Address of the organization to receive the fee
 		uint16 feeBps;        // Organization fee percentage in basis points (bps) (100 bps = 1%)
+	}
+
+	/**
+	 * @dev Referrer fee details. Referrer earns a cut of the PLATFORM fee, not the
+	 *      transaction amount: referrerCut = platformFee * feeBps / 10000.
+	 * @notice For one-time payments the deadline is ignored; the referrer is paid iff
+	 *         `referrer != 0 && feeBps > 0`.
+	 * @notice For subscriptions the deadline gates the payout: once block.timestamp
+	 *         exceeds it, executions stop paying the referrer (the platform keeps the
+	 *         full fee). The deadline is signed by the user as part of the subscription.
+	 */
+	struct ReferrerFee {
+		address referrer;   // Address of the referrer to receive the cut (zero = no referrer)
+		uint16 feeBps;      // Referrer fee as a percentage of the platform fee, in BPS (max 5000 = 50%)
+		uint256 deadline;   // For subscriptions: timestamp past which the referrer is no longer paid.
+		                    // For one-time payments: must be in the future at the time of the payment, otherwise referrer fees ignored
 	}
 
 
@@ -101,31 +196,35 @@ interface IQBitFlowPaymentSystem {
 		bytes16 uuid,
 		address indexed from,
 		address indexed to,
-		uint256 amount
-    );
-
-	/**
-     * @dev Emitted when a payment is processed
-	 * @param tokenAddress Address of the ERC20 token (address(0) for ETH)
-	 * @param uuid Unique identifier for the payment
-     */
-    event TokenPaymentProcessed(
-        address tokenAddress,
-		bytes16 uuid
+		address indexed mint,                 // ERC20 token address (or address(0) for ETH)
+		uint256 amount,
+		uint256 feeAmount,
+		uint256 orgFeeAmount,
+		uint256 referralFeeAmount
     );
 
     /**
      * @dev Process a one-time payment in ETH
      * @param merchant Address of the merchant to receive payment
 	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
+	 * @param uuid Unique identifier for the payment
+	 * @param organizationFee Organization fee details
+	 * @param referrerFee Referrer fee details (deadline is ignored for one-time payments)
      */
-    function processPayment(address payable merchant, uint16 feeBps, bytes16 uuid, OrganizationFee calldata organizationFee) external payable;
+    function processPayment(
+		address payable merchant,
+		uint16 feeBps,
+		bytes16 uuid,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee
+	) external payable;
 
     /**
      * @dev Process a one-time payment in ERC20 tokens
      * @param data Payment data containing details of the payment
 	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
 	 * @param organizationFee Organization fee details
+	 * @param referrerFee Referrer fee details (deadline is ignored for one-time payments)
 	 * @param permitParams Permit parameters for token allowance
 	 * @param permitSupported Whether the token supports permit (EIP-2612)
 	 * @param gasRefund Gas refund parameters for the transaction
@@ -137,6 +236,7 @@ interface IQBitFlowPaymentSystem {
 		Data calldata data,
 		uint16 feeBps,
 		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
 		PermitParams calldata permitParams,
 		bool permitSupported,
 		GasRefund calldata gasRefund
@@ -158,13 +258,23 @@ interface IQBitFlowPaymentSystem {
 	 * @notice It is designed to be flexible enough to handle various types of subscriptions, including recurring payments and pay-as-you-go models.
      */
     struct Subscription {
-        address signer;       // User paying for the subscription
-        uint256 nextPaymentDue;   // Timestamp when next payment is due
-        bool active;              // Whether subscription is active
-		Signature signature; // Signature of the subscription details
-		bool stopped; // Whether the subscription is stopped (for pay-as-you-go)
-		uint256 maxAmount; // Maximum amount allowed per period (to be able to handle price variations)
-		uint256 lastPaymentAmount; // Amount of the last payment made
+        // Slot 0: packed (20 + 1 + 1 + 1 + 8 = 31 bytes; 1 byte free)
+        address signer;                  // the subscriber (user)
+        bool active;
+        bool stopped;
+        SettleMode mode;                 // immutable; bound at creation
+        uint64 nextNonce;                // sequential nonce counter (used by both x402 batches and merchant reports)
+        // Slot 1
+        uint256 nextPaymentDue;
+        // Slot 2: EIP-712 digest of the create-time parameters the subscriber signed.
+        // Includes sessionSigner + mode. Rotation rewrites this slot to swap signers.
+        bytes32 digest;
+        // Slot 3
+        uint256 maxAmount;
+        // Slot 4
+        uint256 currentPaymentAmount;
+        // sessionSigner is NOT stored — the digest is the canonical commitment. Off-chain
+        // readers reconstruct the current signer from the event log (Created + Rotated).
     }
 
 	/**
@@ -173,11 +283,88 @@ interface IQBitFlowPaymentSystem {
 	 * @param nextPaymentDue Timestamp when the next payment is due
 	 * @param initialAllowance Amount of tokens allowed for the subscription
      */
+	/// @dev Canonical schema — parity with Solana's `SubscriptionCreated`. Carries everything
+	///      a backend indexer needs to reconstruct subscription state from this single event.
     event SubscriptionCreated(
-		bytes16 uuid, 
+		bytes16 uuid,
+		address indexed subscriber,
+		address indexed merchant,
+		address indexed mint,                // ERC20 token address (or address(0) for ETH)
 		uint256 nextPaymentDue,
-		uint256 initialAllowance
+		uint256 initialAllowance,
+		uint32 frequency,
+		address referral,
+		uint16 referralFeeBps,
+		uint256 referralDeadline,
+		SettleMode mode,
+		address sessionSigner
     );
+
+	/// @dev Emitted when an x402 batch is settled. The merkle root is the receipt-set commitment
+	///      (events-only — no on-chain merkle root storage; off-chain indexer reconstructs).
+	event X402BatchSettled(
+		bytes16 indexed uuid,
+		address indexed subscriber,
+		address indexed mint,
+		bytes32 merkleRoot,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		uint256 totalAmount,
+		uint256 nextPaymentDue,
+		uint256 remainingAllowance
+	);
+
+	/// @dev Emitted when a merchant-signed usage report is settled.
+	event MerchantReportSettled(
+		bytes16 indexed uuid,
+		address indexed subscriber,
+		address indexed mint,
+		uint64 nonce,
+		uint256 amount,
+		uint64 expiry,
+		bytes32 dataHash,
+		uint256 nextPaymentDue,
+		uint256 remainingAllowance
+	);
+
+	/// @dev Emitted when the subscriber rotates the session signer.
+	event SessionSignerRotated(
+		bytes16 indexed uuid,
+		address oldSessionSigner,
+		address newSessionSigner,
+		bool settledInSameTx
+	);
+
+	/// @dev Off-chain Merkle leaf for x402 receipts. NOT stored on-chain — only the merkle root
+	///      is, and even that lives only in event logs. Each leaf is `keccak256(abi.encode(Receipt))`
+	///      using THIS field order. SDKs must match.
+	struct Receipt {
+		bytes16 uuid;
+		uint64 nonce;
+		uint64 expiry;
+		uint256 amount;
+		bytes32 requestHash;
+		address sessionSigner;
+	}
+
+	/// @dev Args for the optional atomic settle inside `rotateSessionSigner`. Only used when
+	///      `doAtomicSettle == true`; ignored otherwise.
+	struct RotateSettleArgs {
+		uint256 amount;
+		uint64 firstNonce;
+		uint64 lastNonce;
+		bytes32 merkleRoot;
+		bytes userAttestation;
+	}
+
+	/// @dev Merchant-signed usage report for the MerchantReport settlement mode.
+	struct UsageReport {
+		bytes16 uuid;
+		uint64 nonce;
+		uint64 expiry;
+		uint256 amount;
+		bytes32 dataHash;
+	}
 
 
 	/**
@@ -194,8 +381,14 @@ interface IQBitFlowPaymentSystem {
 	 */
 	event SubscriptionPaymentProcessed(
 		bytes16 uuid,
+		address indexed subscriber,
+		address indexed mint,
 		uint256 nextPaymentDue,
-		uint256 remainingAllowance
+		uint256 remainingAllowance,
+		uint256 amount,
+		uint256 feeAmount,
+		uint256 orgFeeAmount,
+		uint256 referralFeeAmount
 	);
 
 	/**
@@ -206,6 +399,15 @@ interface IQBitFlowPaymentSystem {
 	 * @notice The `uuid` field is a unique identifier for the subscription
 	 */
 	event SubscriptionCancelled(
+		bytes16 uuid
+	);
+
+	/**
+	 * @dev Emitted when a subscription is force-cancelled by the contract operator (without a user signature)
+	 * @param uuid Unique identifier for the subscription
+	 * @notice Distinct from SubscriptionCancelled so off-chain monitoring can detect operator-initiated cancellations.
+	 */
+	event SubscriptionForceCancelled(
 		bytes16 uuid
 	);
 
@@ -253,7 +455,10 @@ interface IQBitFlowPaymentSystem {
         uint32 frequency,
 		PermitParams calldata permitParams,
 		bool permitSupported,
-		address organizationFee,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		address sessionSigner,
+		SettleMode mode,
 		Signature calldata signature,
 		GasRefund calldata gasRefundData
     ) external;
@@ -267,6 +472,7 @@ interface IQBitFlowPaymentSystem {
 	 * @param frequency Billing frequency in seconds
 	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
 	 * @param organizationFee Organization fee details
+	 * @param referrerFee Referrer fee details (must match the one signed at creation; deadline gates the payout)
 	 * @param gasRefundData Gas refund parameters for the transaction
      */
     function executeSubscription(
@@ -274,6 +480,7 @@ interface IQBitFlowPaymentSystem {
 		uint32 frequency,
 		uint16 feeBps,
 		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
 		GasRefund calldata gasRefundData
     ) external;
 
@@ -282,7 +489,7 @@ interface IQBitFlowPaymentSystem {
 	 * @dev Cancel a subscription and release any reserved streams
 	 * @param uuid Unique identifier for the subscription
 	 */
-	function cancelSubscription(bytes16 uuid, Signature memory signature) external;
+	function cancelSubscription(bytes16 uuid, Signature calldata signature) external;
 
 
 	/**	
@@ -307,10 +514,11 @@ interface IQBitFlowPaymentSystem {
 	 * @param from Address of the user who owns the subscription
 	 * @param tokenAddress Address of the ERC20 token (address(0) for ETH)
 	 * @param newMaxAmount New maximum amount allowed per period
+	 * @param nonce The current nonce for `from`; included in the signed payload (replay protection)
 	 * @param signature Signature of the request
 	 * @param gasRefundData Gas refund parameters for the transaction
 	 */
-	function updateMaxAmount(bytes16 uuid, address from, address tokenAddress, uint256 newMaxAmount, Signature memory signature, GasRefund calldata gasRefundData) external;
+	function updateMaxAmount(bytes16 uuid, address from, address tokenAddress, uint256 newMaxAmount, uint256 nonce, Signature calldata signature, GasRefund calldata gasRefundData) external;
     
 
 
@@ -336,37 +544,91 @@ interface IQBitFlowPaymentSystem {
 		uint32 frequency,
 		PermitParams calldata permitParams,
 		bool permitSupported,
-		address organizationFee,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		address sessionSigner,
+		SettleMode mode,
 		Signature calldata signature,
 		GasRefund calldata gasRefundData
 	) external;
 
-	/**
-	* @dev Execute a pay-as-you-go payment
-	* @dev Throws if the subscription is not active, spending limit is exceeded, or insufficient allowance
-	* @dev Uses IERC20Permit to set allowance for the payment
-	* @dev Emits PayAsYouGoPaymentProcessed event
-	* @param data Subscription data containing details of the subscription
-	* @param frequency Duration of each spending period in seconds
-	* @param feeBps Fee percentage in basis points
-	* @param organizationFee Organization fee details
-	* @param gasRefundData Gas refund parameters for the transaction
-	*/
-	function executePayAsYouGoPayment(
+	/// @dev Settle a batch of x402 receipts via Merkle-root commitment. The contract stores the
+	///      root only; per-receipt verification reconstructs the merkle tree off-chain from the
+	///      the caller-asserted total of the receipt set.
+	function settleX402Batch(
 		Data calldata data,
 		uint32 frequency,
 		uint16 feeBps,
 		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		address sessionSigner,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
 		GasRefund calldata gasRefundData
 	) external;
 
+	/// @dev Settle a merchant-signed usage report. EIP-1271 supported via SignatureChecker.
+	function settleMerchantReport(
+		Data calldata data,
+		uint32 frequency,
+		uint16 feeBps,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		address sessionSigner,
+		UsageReport calldata report,
+		bytes calldata merchantSig,
+		GasRefund calldata gasRefundData
+	) external;
+
+	// verifyReceiptInBatch removed: no on-chain merkle root storage; off-chain disputes
+	// reconstruct from X402BatchSettled events.
+
+	/// @dev Rotate the session signer. Optionally settles a final x402 batch under the OLD
+	///      signer in the same tx (bypasses the period guard — subscriber's sig authorizes it).
+	function rotateSessionSigner(
+		bytes16 uuid,
+		Data calldata data,
+		uint32 frequency,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		uint16 feeBps,
+		address oldSessionSigner,
+		address newSessionSigner,
+		uint256 nonce,
+		Signature calldata userSig,
+		RotateSettleArgs calldata settle,
+		bool doAtomicSettle,
+		GasRefund calldata gasRefundData
+	) external;
+
+	// skipNonce removed: nonce check is now `firstNonce >= subscription.nextNonce` (loose).
+	// Relayers naturally skip past lost receipts by starting the next batch later.
+
+	// setMaxGasRefund removed: cap is now an immutable `MAX_GAS_REFUND_WEI` constant.
+
+	/// @dev View: next valid nonce for x402 batches / merchant reports on this subscription.
+	function getNextNonce(bytes16 uuid) external view returns (uint64);
+
+	/// @dev View: full subscription state in one call. sessionSigner is NOT included —
+	///      track it via the event log.
+	function getSubscriptionState(bytes16 uuid) external view returns (
+		address signer,
+		uint64 nextNonce,
+		uint256 nextPaymentDue,
+		uint256 maxAmount,
+		uint256 currentPaymentAmount,
+		bool active,
+		bool stopped,
+		SettleMode mode
+	);
 
 	/**
 	 * @dev Cancel a pay-as-you-go subscription, setting it as stopped. The last billing will be made, and then the subscription will be cancelled.
 	 * @param uuid Unique identifier for the subscription
 	 * @param signature Signature of the cancellation request
 	 */
-	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature memory signature) external;
+	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature calldata signature) external;
 
 	
 	//////////////////// Allowance management \\\\\\\\\\\\\\\\\\\\
@@ -441,17 +703,11 @@ interface IQBitFlowPaymentSystem {
 	//////////////////// Gas Refund \\\\\\\\\\\\\\\\\\\\
 
 
-	/**
-	 * @dev Event emitted when a gas refund fails
-	 * @param uuid Unique identifier for the transaction
-	 * @param signer The address of the signer for the transaction
-	 * @notice This event is emitted when a gas refund fails to be processed
-	 * @notice It indicates that the gas refund could not be completed for the specified transaction
-	 */
-	event GasRefundFailed(
+	/// @dev Emitted when a gas refund is successfully processed (parity with Solana's
+	///      ComputeRefundProcessed). Refund failures now revert the tx — `GasRefundFailed`
+	///      was removed.
+	event GasRefundProcessed(
 		bytes16 uuid,
-		address signer,
-		address tokenAddress,
 		uint256 amount
 	);
 

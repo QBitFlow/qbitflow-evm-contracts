@@ -40,6 +40,9 @@ contract QBitFlowProxyFactory {
     
     // Array of all created proxy contracts
     address[] private proxies;
+
+	// Mapping to fast check if a proxy was created by this factory
+	mapping(address => bool) private isOwnProxy;
     
     // user => uuid => PaymentStream
     mapping(address => mapping(bytes16 => PaymentStream)) private userStreams;
@@ -80,21 +83,11 @@ contract QBitFlowProxyFactory {
         require(user != address(0), "Invalid user address");
         require(token != address(0), "Invalid token address");
 		require(proxyAddress != address(0), "Invalid proxy address");
+		require(isOwnProxy[proxyAddress], "Proxy not from this factory");
 		require(!userStreams[user][uuid].active, "Stream already exists");
 
 		// Ensure the proxy is valid, and is created by this factory
 		QBitFlowProxy proxy = QBitFlowProxy(proxyAddress);
-
-		// Check that the proxy was created by this factory
-		// It's possible the proxy doesn't implement getFactory(), so we use a try-catch
-		try proxy.getFactory() returns (address factoryAddress) {
-
-			// If the proxy implements getFactory(), check that it matches this factory
-			require(factoryAddress == address(this), "Proxy not from this factory");
-		} catch {
-			revert("Invalid proxy for stream");
-		}
-
 
 		// Create a permit for the user to allow this contract to spend tokens, and keep track of the payment stream
 		if (permitSupported) {
@@ -160,18 +153,12 @@ contract QBitFlowProxyFactory {
         address user,
         bytes16 uuid,
         uint256 amount
-    ) external onlyMain returns (bool) {
+    ) external onlyMain {
         PaymentStream storage stream = userStreams[user][uuid];
         require(stream.active, "Stream not active");
         
         // Transfer tokens from user to this contract via proxy
-		try QBitFlowProxy(stream.proxy).transferToFactory(user, stream.token, amount) {
-			return true;
-		}
-		catch {
-			// If it failed, then the user might not have enough tokens, release the reservation
-			return false;
-		}
+		QBitFlowProxy(stream.proxy).transferToFactory(user, stream.token, amount);
     }
 
 
@@ -218,7 +205,7 @@ contract QBitFlowProxyFactory {
 	 * @notice This function is used to ensure that each user-token pair has a unique proxy
 	 *         and to create a new proxy if no existing one is available.
 	 */
-    function getAvailableProxyForUser(address user, address token) external onlyMain view returns (address) {
+    function getAvailableProxyForUser(address user, address token) external view returns (address) {
 		// Now, iterate through all the available proxies, and return the first one that is not used for this tuple (user, token)
 		for (uint i = 0; i < proxies.length; i++) {
 			if (!QBitFlowProxy(proxies[i]).hasStreamReservation(user, token)) {
@@ -243,6 +230,7 @@ contract QBitFlowProxyFactory {
         QBitFlowProxy(proxy).initialize(nextProxyId);
         
         proxies.push(proxy);
+		isOwnProxy[proxy] = true; // Mark this proxy as created by this factory
 
         nextProxyId++;
         
@@ -256,7 +244,7 @@ contract QBitFlowProxyFactory {
 	 * @notice This function is useful for tracking the number of proxies created by the factory,
 	 *         which can be useful for monitoring and management purposes.
 	 */
-    function getProxyCount() external onlyMain view returns (uint256) {
+    function getProxyCount() external view returns (uint256) {
         return proxies.length;
     }
     
@@ -272,7 +260,6 @@ contract QBitFlowProxyFactory {
 	 */
     function getStreamInfo(address user, bytes16 uuid) 
         external 
-		onlyMain
         view 
         returns (PaymentStream memory) 
     {
@@ -288,7 +275,6 @@ contract QBitFlowProxyFactory {
 	 */
 	function getCurrentSpender(address user, bytes16 uuid) 
 		external 
-		onlyMain
 		view 
 		returns (address) 
 	{
@@ -309,7 +295,6 @@ contract QBitFlowProxyFactory {
 	 */
     function getStreamReservation(address user, bytes16 uuid) 
         external 
-        onlyMain
         view 
         returns (QBitFlowProxy.StreamReservation memory) 
     {
@@ -330,7 +315,6 @@ contract QBitFlowProxyFactory {
 	 */
 	function getRemainingReservation(address user, bytes16 uuid) 
 		external 
-		onlyMain
 		view 
 		returns (uint256) 
 	{
@@ -348,7 +332,7 @@ contract QBitFlowProxyFactory {
 	 * @notice This function is useful for tracking and managing all proxies created by the factory,
 	 *         allowing the main contract to have an overview of all proxies in use.
 	 */
-	function getAllProxies() external onlyMain view returns (address[] memory) {
+	function getAllProxies() external view returns (address[] memory) {
 		return proxies;
 	}
 }

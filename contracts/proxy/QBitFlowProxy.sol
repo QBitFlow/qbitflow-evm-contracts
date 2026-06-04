@@ -37,12 +37,17 @@ contract QBitFlowProxy {
     }
 
 	function initialize(uint32 _proxyId) external onlyFactory {
+		require(proxyId == 0, "Already initialized");
 		require(_proxyId > 0, "Proxy ID must be positive");
 
 		proxyId = _proxyId;
 	}
 
 	function isInitialized() external view returns (bool) {
+		return this._isInitialized();
+	}
+
+	function _isInitialized() internal view returns (bool) {
 		return proxyId > 0;
 	}
     
@@ -71,7 +76,7 @@ contract QBitFlowProxy {
 		require(amount > 0, "Amount must be greater than zero");
 		// Ensure an existing reservation does not already exist
 		require(!streamReservations[user][token].exists, "Reservation already exists for this user and token");
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 
 
 		// Use permit to allow this contract to spend tokens on behalf of the user
@@ -104,11 +109,12 @@ contract QBitFlowProxy {
         bytes32 s
 	) external onlyFactory {
 		require(amount > 0, "New amount must be greater than zero");
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		StreamReservation storage reservation = streamReservations[user][token];
 		require(reservation.exists, "No existing reservation for this user and token");
 
 		// Can only increase the reservation
+		// new permit overwrites old allowance, so we need to ensure the new amount is greater than the existing amount to prevent reducing the reservation
 		require(amount > reservation.amount, "New amount must be greater than existing amount");
 
 		// Use permit to allow this contract to spend tokens on behalf of the user
@@ -123,7 +129,7 @@ contract QBitFlowProxy {
 		);
 
 		reservation.amount = amount;
-		reservation.usedAmount = 0; // Reset used amount on update
+		reservation.usedAmount = 0; // Reset used amount on update (replace and re-baseline the stream)
 	}
 
 	// Approval-based reservation (no permit)
@@ -133,12 +139,12 @@ contract QBitFlowProxy {
         uint256 amount
     ) external onlyFactory {
         require(amount > 0, "Amount must be > 0");
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
         require(!streamReservations[user][token].exists, "Reservation exists");
 
         // Ensure the user has granted this proxy enough allowance.
         uint256 allowance = IERC20(token).allowance(user, address(this));
-        require(allowance >= amount, "Insufficient allowance to proxy");
+        require(allowance > amount, "Insufficient allowance to proxy");
 
         streamReservations[user][token] = StreamReservation({ amount: amount, usedAmount: 0, exists: true });
     }
@@ -150,7 +156,7 @@ contract QBitFlowProxy {
         uint256 newAmount
     ) external onlyFactory {
         require(newAmount > 0, "Amount must be > 0");
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
         StreamReservation storage reservation = streamReservations[user][token];
         require(reservation.exists, "No reservation");
 
@@ -174,7 +180,7 @@ contract QBitFlowProxy {
         address user,
         address token
     ) external onlyFactory {
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		StreamReservation storage reservation = streamReservations[user][token];
 
 		if (!reservation.exists || reservation.amount == 0) {
@@ -199,7 +205,7 @@ contract QBitFlowProxy {
         address token,
         uint256 amount
     ) external onlyFactory {
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		StreamReservation storage reservation = streamReservations[user][token];
 
 		require(reservation.exists, "No reservation exists for this user and token");
@@ -228,7 +234,7 @@ contract QBitFlowProxy {
         view 
         returns (StreamReservation memory) 
     {
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		StreamReservation storage reservation = streamReservations[user][token];
 		require(reservation.exists, "No reservation exists for this user and token");
 		return reservation;
@@ -248,7 +254,7 @@ contract QBitFlowProxy {
 		view 
 		returns (uint256) 
 	{
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		StreamReservation storage reservation = streamReservations[user][token];
 		require(reservation.exists, "No reservation exists for this user and token");
 		return reservation.amount - reservation.usedAmount;
@@ -267,13 +273,7 @@ contract QBitFlowProxy {
 		view 
 		returns (bool) 
 	{
-		require(this.isInitialized(), "Proxy not initialized");
+		require(this._isInitialized(), "Proxy not initialized");
 		return streamReservations[user][token].exists;
-	}
-
-
-	function getFactory() external view returns (address) {
-		require(this.isInitialized(), "Proxy not initialized");
-		return factory;
 	}
 }

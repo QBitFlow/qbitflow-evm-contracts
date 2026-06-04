@@ -1,5 +1,6 @@
 require("@nomicfoundation/hardhat-toolbox");
 require("dotenv").config({path: process.env.DOTENV_PATH || ".env"});
+require("hardhat-contract-sizer");
 
 module.exports = {
 	solidity: {
@@ -7,11 +8,18 @@ module.exports = {
 		settings: {
 			optimizer: {
 				enabled: true,
-				// runs: 100,
+				runs: 200,
 			},
 			viaIR: true,
 			evmVersion: "cancun",
 		},
+		contractSizer: {
+			alphaSort: true,
+			disambiguatePaths: false,
+			runOnCompile: true,      // auto-print sizes after every compile
+			strict: true,            // fail build if > 24,576 bytes
+			only: [],                // e.g. [":ERC20$"] to filter
+      },
 	},
 	networks: {
 		hardhat: {

@@ -712,7 +712,6 @@ interface IQBitFlowPaymentSystem {
 	);
 
 	struct GasRefund {
-		uint256 gasPrice; // Gas price at the time of the transaction
 		uint256 tokenPriceInWei; // Price of the token in wei
 	}
 

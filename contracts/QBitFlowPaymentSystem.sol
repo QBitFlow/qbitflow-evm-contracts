@@ -223,16 +223,15 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	 */
 	function refundGas(
 		uint256 gasUsed,
-		uint256 gasPrice,
 		uint256 tokenPriceInWei,
 		bytes16 uuid,
 		address signer,
 		address token,
 		bool forSubscription
 	) internal returns (uint256) {
-		if (tokenPriceInWei == 0 || gasPrice == 0 || gasUsed == 0) revert InvalidGasRefundParams();
+		if (tokenPriceInWei == 0 || gasUsed == 0) revert InvalidGasRefundParams();
 
-		uint256 gasCostInWei = gasUsed * gasPrice;
+		uint256 gasCostInWei = gasUsed * tx.gasprice;
 		if (gasCostInWei > MAX_GAS_REFUND_WEI) revert GasRefundExceedsCap();
 
 		// Ceiling division — parity with Solana's compute_refund.
@@ -266,11 +265,11 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// not charged (the operator absorbs the gas of the failed tx). If `refundGas` reverts post-
 	// execution, that bubbles up and the whole tx reverts — by design (every refund must produce
 	// a real refund; see `refundGas` doc).
-	modifier gasRefund(uint256 gasPrice, uint256 tokenPriceInWei, bytes16 uuid, address signer, address token, bool forSubscription, uint16 overhead) {
+	modifier gasRefund(uint256 tokenPriceInWei, bytes16 uuid, address signer, address token, bool forSubscription, uint16 overhead) {
 		uint256 initialGas = gasleft();
 		_;
 		uint256 gasUsed = initialGas - gasleft() + 23000 + overhead; // base tx cost + per-function overhead
-		refundGas(gasUsed, gasPrice, tokenPriceInWei, uuid, signer, token, forSubscription);
+		refundGas(gasUsed, tokenPriceInWei, uuid, signer, token, forSubscription);
 	}
 
 	modifier onlyOwner() {
@@ -412,7 +411,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
         override
         nonReentrant
 		onlyOwner
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, false, 0)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, false, 0)
     {
         if (data.to == address(0) || data.tokenAddress == address(0)) revert InvalidAddress();
 		if (data.to == data.from) revert InvalidAddress();
@@ -664,7 +663,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
         override
 		onlyOwner
 		nonReentrant
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 61000)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 61000)
     {
 		// Regular subs are operator-direct: sessionSigner is irrelevant and must be zero for hygiene.
 		if (mode != SettleMode.Regular) revert WrongSettleMode();
@@ -703,7 +702,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
         override
         nonReentrant
 		onlyOwner
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 6000)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 6000)
     {
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -788,7 +787,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		uint256 nonce, 
 		Signature calldata signature, 
 		GasRefund calldata gasRefundData
-	) external override onlyOwner nonReentrant gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, uuid, from, tokenAddress, true, 61000) {
+	) external override onlyOwner nonReentrant gasRefund(gasRefundData.tokenPriceInWei, uuid, from, tokenAddress, true, 61000) {
 		Subscription storage subscription = subscriptions[uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
 		if (from != subscription.signer) revert InvalidSigner();
@@ -845,7 +844,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		override
 		onlyOwner
 		nonReentrant
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 65000)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 65000)
 	{
 		// PAYG-style subscriptions must be either x402 receipt batches or merchant-signed
 		// usage reports. There is no operator-direct PAYG path in this contract.
@@ -915,7 +914,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		override
 		onlyOwner
 		nonReentrant
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 15000)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 15000)
 	{
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -979,7 +978,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		override
 		onlyOwner
 		nonReentrant
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 10000)
+		gasRefund(gasRefundData.tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, 10000)
 	{
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -1268,7 +1267,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		override
 		onlyOwner
 		nonReentrant
-		gasRefund(gasRefundData.gasPrice, gasRefundData.tokenPriceInWei, uuid, signer, tokenAddress, true, 42000)
+		gasRefund(gasRefundData.tokenPriceInWei, uuid, signer, tokenAddress, true, 42000)
 	{
 
 		Subscription storage subscription = subscriptions[uuid];

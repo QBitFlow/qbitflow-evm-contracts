@@ -85,7 +85,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// --- Typehashes ---
 
 	bytes32 private constant NATIVE_PAYMENT_TYPEHASH = keccak256(
-		"processPayment(address merchant,bytes16 uuid,Fee fees)"
+		"processPayment(address merchant,bytes16 uuid,uint256 value,uint256 deadline,uint16 platformFeeBps,address organization,uint16 organizationFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline)"
 	);
 
 	// createSubscription: signed by the subscriber. Binds referrer + sessionSigner + mode
@@ -129,9 +129,14 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		"X402Receipt(bytes16 uuid,address to,address tokenAddress,uint256 amount,uint16 feeBps,address organization,uint16 orgFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes32 requestHash)"
 	);
 
-	// Permit2 witnessTypeString format: "<WitnessTypeName> witness)<witness type def>TokenPermissions(address token,uint256 amount)"
+	// Permit2 witnessTypeString format:
+	//   "<WitnessTypeName> witness)<dependencies-in-alphabetical-order>"
+	// Per EIP-712, when multiple struct types are referenced, their definitions must be
+	// listed in alphabetical order. Here: TokenPermissions (T) BEFORE X402Receipt (X).
+	// SDKs producing Permit2 sigs via `signTypedData` enforce this sort and will produce
+	// mismatched hashes if the contract's string disagrees with the SDK's ordering.
 	string private constant X402_WITNESS_TYPE_STRING =
-		"X402Receipt witness)X402Receipt(bytes16 uuid,address to,address tokenAddress,uint256 amount,uint16 feeBps,address organization,uint16 orgFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes32 requestHash)TokenPermissions(address token,uint256 amount)";
+		"X402Receipt witness)TokenPermissions(address token,uint256 amount)X402Receipt(bytes16 uuid,address to,address tokenAddress,uint256 amount,uint16 feeBps,address organization,uint16 orgFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes32 requestHash)";
 
 	// processX402PaymentExact uses manual gas accounting (no modifier wrapping) — see
 	// the function body for why. This constant fills the off-body envelope, which is
@@ -189,7 +194,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	function updateOwner(address newOwner, uint256 nonce, Signature calldata cosignerSig)
 		external onlyOwner
 	{
-		if (newOwner == address(0) || newOwner == owner || newOwner == cosigner) revert InvalidAddress();
+		if (newOwner == address(0) || newOwner == owner || newOwner == cosigner || newOwner == address(this)) revert InvalidAddress();
 		_consumeNonce(cosigner, nonce);
 
 		_validateSignature(
@@ -204,7 +209,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	function updateCosigner(address newCosigner, uint256 nonce, Signature calldata cosignerSig)
 		external onlyOwner
 	{
-		if (newCosigner == address(0) || newCosigner == owner || newCosigner == cosigner) revert InvalidAddress();
+		if (newCosigner == address(0) || newCosigner == owner || newCosigner == cosigner || newCosigner == address(this)) revert InvalidAddress();
 		_consumeNonce(cosigner, nonce);
 
 		_validateSignature(
@@ -417,13 +422,26 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		address payable merchant,
 		bytes16 uuid,
 		Fee calldata fees,
+		uint256 deadline,
 		Signature calldata ownerSignature
 	) external payable override nonReentrant {
 		if (merchant == address(0) || merchant == msg.sender) revert InvalidAddress();
 
+		if (block.timestamp > deadline) revert Expired();
+
 		// Validate the owner signature (native payments are sent directly by the user, bypassing the operator, we enforce the parameters via an on-chain signature check against the `owner` address).
+		// IMPORTANT: every field listed in NATIVE_PAYMENT_TYPEHASH must appear here in the
+		// SAME ORDER. Missing one silently produces an EIP-712 hash mismatch (the sig won't
+		// recover to the operator and the tx reverts with InvalidSignature).
 		_validateSignature(
-			abi.encode(NATIVE_PAYMENT_TYPEHASH, merchant, uuid, fees),
+			abi.encode(NATIVE_PAYMENT_TYPEHASH,
+				merchant, uuid,
+				msg.value,
+				deadline,
+				fees.platformFeeBps,
+				fees.organizationFee.organization, fees.organizationFee.feeBps,
+				fees.referrerFee.referrer, fees.referrerFee.feeBps, fees.referrerFee.deadline
+			),
 			owner, ownerSignature
 		);
 
@@ -551,7 +569,11 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 		IERC20 token = IERC20(data.tokenAddress);
 
-		// Distribute fees to organization and referrer (if applicable)
+		// Org + referrer transfers happen BEFORE the gas-refund snapshot — their gas is
+		// captured by `initialGas - gasleft()` inside `_computeRefundGas`. This keeps the
+		// post-snapshot work fixed (owner + merchant transfers + emits), so a single
+		// `X402_EXACT_OVERHEAD` constant covers BOTH "platform-only" and "with-extras"
+		// configurations within the gas-refund ratio envelope.
 		if (amounts.orgFeeAmount > 0) {
 			SafeERC20.safeTransfer(token, fees.organizationFee.organization, amounts.orgFeeAmount);
 		}
@@ -564,19 +586,16 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		// separate transfer).
 		uint256 gasRefundInTokens = _computeRefundGas(initialGas, tokenPriceInWei, X402_EXACT_OVERHEAD);
 
-		// Distribute. Platform owner gets `feeAmount + gasRefundInTokens` in one transfer.
-		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount + gasRefundInTokens);
-		emit GasRefundProcessed(data.uuid, gasRefundInTokens);
-
-
 		// Merchant must receive a positive amount after fees + gas refund.
 		uint256 totalDeductions = amounts.platformFeeAmount + amounts.orgFeeAmount + amounts.referralFeeAmount + gasRefundInTokens;
 		if (data.amount <= totalDeductions) revert InsufficientAllowance();
 		uint256 merchantAmount = data.amount - totalDeductions;
 
+		// Owner + merchant transfers happen AFTER the snapshot — covered by overhead constant.
+		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount + gasRefundInTokens);
 		SafeERC20.safeTransfer(token, data.to, merchantAmount);
 
-
+		emit GasRefundProcessed(data.uuid, gasRefundInTokens);
 		emit X402PaymentProcessed(
 			data.uuid, data.from, data.to, data.tokenAddress,
 			amounts, gasRefundInTokens, auth.requestHash
@@ -752,7 +771,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 		subscription.currentCycleUsed = 0;
 
-		if (data.amount > subscription.maxAmountPerCycle) {
+		if (data.amount >= subscription.maxAmountPerCycle) {
 			revert MaxAmountPerCycleExceeded();
 		}
 
@@ -1068,6 +1087,19 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// updateMaxAmountPerCycle (increase up to 3x, decrease floored at currentCycleUsed)
 	// ====================================================================
 
+	/// @notice Update the per-cycle cap for `uuid`. Increase capped at 3x current
+	///         (phishing guard); decrease floored strictly above `currentCycleUsed`.
+	/// @dev DECREASE EDGE CASE — backend responsibility. The check
+	///      `newMaxAmountPerCycle > subscription.currentCycleUsed` does NOT account
+	///      for the in-flight gas refund that the `gasRefund` modifier will add to
+	///      `currentCycleUsed` AFTER this function body returns. If the new cap is
+	///      sized too close to `currentCycleUsed`, the modifier's later check
+	///      (`currentCycleUsed + gasRefundInTokens > maxAmountPerCycle`) will revert
+	///      the WHOLE tx — the cap change is rolled back too. Function is `onlyOwner`,
+	///      so the backend is responsible for sizing the new cap with enough headroom
+	///      to absorb the per-cycle gas refund. As a guideline, `newMaxAmountPerCycle`
+	///      should be at least `currentCycleUsed + 2 * expected_gas_refund_tokens`
+	///      to comfortably cover the in-flight refund + a normal-load settle next cycle.
 	function updateMaxAmountPerCycle(
 		bytes16 uuid,
 		Data calldata data,
@@ -1136,6 +1168,18 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// extendAllowance (replaces v1's increaseAllowance)
 	// ====================================================================
 
+	/// @notice Extend the per-sub proxy's Permit2 allowance. The new amount fully
+	///         REPLACES the current Permit2 allowance for `(user, token, proxy)`.
+	/// @dev TOKEN-MISMATCH CAVEAT — backend responsibility. This function does NOT
+	///      verify that `permit2Data.permit.details.token` matches the subscription's
+	///      actual token (the sub's token is not stored on-chain; it's bound in the
+	///      sub's digest only). If the backend submits a `permit2Data` for the wrong
+	///      token, the user's Permit2 sig is consumed against the wrong (token, proxy)
+	///      slot, and the new allowance is unreachable (settle paths use the sub's
+	///      digest-bound token, never this one). The wrong-token allowance sits idle.
+	///      Not exploitable (proxy can't be triggered for a non-sub token), but the
+	///      user's signature is wasted. Function is `onlyOwner`, so the backend is
+	///      responsible for constructing `permit2Data` with the correct token.
 	function extendAllowance(
 		bytes16 uuid,
 		Permit2Data calldata permit2Data,
@@ -1184,5 +1228,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 	function getNextNonce(bytes16 uuid) external view override returns (uint64) {
 		return subscriptions[uuid].nextNonce;
+	}
+
+	function getProxyAddress(bytes16 uuid) external view override returns (address) {
+		return factory.predictProxy(uuid);
 	}
 }

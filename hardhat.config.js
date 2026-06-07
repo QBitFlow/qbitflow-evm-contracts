@@ -25,8 +25,11 @@ module.exports = {
 		hardhat: {
 			chainId: 1337,
 			mining: {
-				auto: false, // disable automine
-				interval: 1000, // mine every 1000 ms (1s)
+				// Tests require immediate receipts (chai-matchers `.to.emit` and
+				// `.revertedWithCustomError` race the receipt fetch on interval mining
+				// and fail with "receipt should not be null"). For local-node debugging
+				// use the `localhost` network entry below, which keeps interval mining.
+				auto: true,
 			},
 		},
 		sepolia: {

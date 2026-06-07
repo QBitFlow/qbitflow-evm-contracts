@@ -67,6 +67,9 @@ interface IQBitFlowPaymentSystem {
 	/// @dev Replay protection: provided nonce doesn't match the current expected nonce.
 	error InvalidNonce();
 
+	/// @dev User-signed signature expired based on its `deadline` field.
+	error Expired();
+
 	/// @dev Cancelling a sub whose next payment is overdue is rejected; either pay
 	///      the period or call `forceCancelSubscription`.
 	error CannotCancelOverdue();
@@ -213,6 +216,7 @@ interface IQBitFlowPaymentSystem {
 		address payable merchant,
 		bytes16 uuid,
 		Fee calldata fees,
+		uint256 deadline,
 		Signature calldata ownerSignature
 	) external payable;
 
@@ -511,6 +515,9 @@ interface IQBitFlowPaymentSystem {
 
 	/// @notice View: next valid nonce for x402 batches / merchant reports.
 	function getNextNonce(bytes16 uuid) external view returns (uint64);
+
+	/// @notice View: compute the per-sub proxy address for `uuid`. Useful for
+	function getProxyAddress(bytes16 uuid) external view returns (address);
 
 	//////////////////// Admin \\\\\\\\\\\\\\\\\\\\
 

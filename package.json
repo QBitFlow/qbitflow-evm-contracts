@@ -1,19 +1,24 @@
 {
-	"name": "qbitflow-evm-contracts",
-	"version": "1.0.0",
+	"author": "QBitFlow",
+	"bugs": {
+		"url": "https://github.com:QBitFlow/qbitflow-evm-contracts.git/issues"
+	},
+	"dependencies": {
+		"dotenv": "^17.2.2",
+		"solc": "^0.8.35"
+	},
 	"description": "QBitFlow is a decentralized payment system that enables non-custodial one-time payments and recurring subscriptions on Ethereum. Built with security and user experience in mind, QBitFlow allows users to pay in ERC20 tokens without holding ETH for gas fees, through an innovative gas refund mechanism.",
-	"main": "index.js",
+	"devDependencies": {
+		"@nomicfoundation/hardhat-toolbox": "^6.1.0",
+		"@nomicfoundation/solidity-analyzer-darwin-arm64": "^0.1.2",
+		"@openzeppelin/contracts": "^5.4.0",
+		"ethers": "^6.15.0",
+		"hardhat-contract-sizer": "^2.10.1"
+	},
 	"directories": {
 		"test": "tests"
 	},
-	"scripts": {
-		"test": "echo \"Error: no test specified\" && exit 1",
-		"deploy-test": "HARDHAT_NETWORK=localhost node scripts/deploy-local.js .env.development"
-	},
-	"repository": {
-		"type": "git",
-		"url": "git+ssh://git@github.com:QBitFlow/qbitflow-evm-contracts.git"
-	},
+	"homepage": "https://github.com:QBitFlow/qbitflow-evm-contracts.git#readme",
 	"keywords": [
 		"qbitflow",
 		"cryptocurrency",
@@ -32,21 +37,16 @@
 		"api-client",
 		"typescript"
 	],
-	"author": "QBitFlow",
 	"license": "MPL-2.0",
-	"bugs": {
-		"url": "https://github.com:QBitFlow/qbitflow-evm-contracts.git/issues"
+	"main": "index.js",
+	"name": "qbitflow-evm-contracts",
+	"repository": {
+		"type": "git",
+		"url": "git+ssh://git@github.com:QBitFlow/qbitflow-evm-contracts.git"
 	},
-	"homepage": "https://github.com:QBitFlow/qbitflow-evm-contracts.git#readme",
-	"devDependencies": {
-		"@nomicfoundation/hardhat-toolbox": "^6.1.0",
-		"@nomicfoundation/solidity-analyzer-darwin-arm64": "^0.1.2",
-		"@openzeppelin/contracts": "^5.4.0",
-		"ethers": "^6.15.0",
-		"hardhat-contract-sizer": "^2.10.1"
+	"scripts": {
+		"deploy-test": "HARDHAT_NETWORK=localhost node scripts/deploy-local.js .env.development",
+		"test": "DOTENV_PATH=.env.development npx hardhat test"
 	},
-	"dependencies": {
-		"dotenv": "^17.2.2",
-		"solc": "^0.8.30"
-	}
+	"version": "1.0.0"
 }

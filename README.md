@@ -1,7 +1,7 @@
 # QBitFlow Payment System - Smart Contracts
 
 [![License: MPL 2.0](https://img.shields.io/badge/License-MPL%202.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0)
-[![Solidity](https://img.shields.io/badge/Solidity-^0.8.28-blue.svg)](https://docs.soliditylang.org/)
+[![Solidity](https://img.shields.io/badge/Solidity-^0.8.35-blue.svg)](https://docs.soliditylang.org/)
 
 > Non-custodial payment and subscription infrastructure for Ethereum and EVM-compatible chains
 

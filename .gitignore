@@ -21,3 +21,5 @@ test/
 
 scripts/send-sepolia.js
 scripts/signatures.js
+
+x402-flow.md

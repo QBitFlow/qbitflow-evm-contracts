@@ -1,6 +1,8 @@
 const path = require("path");
 const fs = require("fs");
 
+const PERMIT2_ADDRESS = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
+
 const deploy = async (hre, name, signer, contractArgs) => {
 	console.log(`\nDeploying ${name} contract...`);
 	const contractFactory = await hre.ethers.getContractFactory(name, {
@@ -132,6 +134,7 @@ async function main() {
 	// Deploy mock tokens
 	const tokensAddresses = await deployTokens(hre, deployer);
 
+
 	// Save the contract addresses for later use
 	const addresses = {
 		QBitFlowPaymentSystem: await coreSystem.getAddress(),
@@ -144,6 +147,18 @@ async function main() {
 		path.join(__dirname, "../deployed-addresses.json"),
 		JSON.stringify(addresses, null, 2),
 	);
+
+	// Deploy Mock Permit2 to the Permit2 address if not already deployed
+	const existingCode = await hre.ethers.provider.getCode(PERMIT2_ADDRESS);
+	if (existingCode && existingCode !== "0x") console.log("MockPermit2 already deployed at Permit2 address");
+	else {
+		console.log("Deploying MockPermit2 to Permit2 address...");
+		const MockPermit2 = await hre.ethers.getContractFactory("MockPermit2");
+		const instance = await MockPermit2.deploy();
+		await instance.waitForDeployment();
+		const runtimeCode = await hre.ethers.provider.getCode(await instance.getAddress());
+		await hre.ethers.provider.send("hardhat_setCode", [PERMIT2_ADDRESS, runtimeCode]);
+	}
 }
 
 main()

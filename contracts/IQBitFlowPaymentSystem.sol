@@ -473,7 +473,6 @@ interface IQBitFlowPaymentSystem {
 	///      contract can verify-then-rewrite the digest atomically. The structural fields
 	///      themselves are validated against the OLD digest before the cap change applies.
 	function updateMaxAmountPerCycle(
-		bytes16 uuid,
 		Data calldata data,
 		uint32 frequency,
 		OrganizationFee calldata organizationFee,
@@ -500,18 +499,6 @@ interface IQBitFlowPaymentSystem {
 	/// @notice View: full subscription state. Session signer is NOT included — track
 	///         it via event log (Created + Rotated).
 	function getSubscription(bytes16 uuid) external view returns (Subscription memory);
-
-	/// @notice View: packed state convenience view.
-	function getSubscriptionState(bytes16 uuid) external view returns (
-		address signer,
-		uint64 nextNonce,
-		uint256 nextPaymentDue,
-		uint256 maxAmountPerCycle,
-		uint256 currentCycleUsed,
-		bool active,
-		bool stopped,
-		SettleMode mode
-	);
 
 	/// @notice View: next valid nonce for x402 batches / merchant reports.
 	function getNextNonce(bytes16 uuid) external view returns (uint64);

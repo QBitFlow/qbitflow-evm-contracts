@@ -31,7 +31,8 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 	// --- Fee policy ---
 	uint16 private constant FEE_DENOMINATOR = 10000;
-	uint32 private constant MIN_FREQUENCY = 1 hours;           // drain-rate cap floor
+	// uint32 private constant MIN_FREQUENCY = 1 hours;           // drain-rate cap floor
+	uint32 private constant MIN_FREQUENCY = 60;           // drain-rate cap floor
 	uint16 private constant MIN_FEE_FOR_CONTRACT_BPS = 50;     // 0.5% min platform fee
 	uint16 public  constant MAX_FEE_PLATFORM_BPS = 1500;       // 15% max platform fee
 	uint16 public  constant MAX_FEE_ORGANIZATION_BPS = 5000;   // 50% max org fee
@@ -180,11 +181,12 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		address signer,
 		address token,
 		bool forSubscription,
-		uint32 overhead
+		uint32 overhead,
+		bool bestEffort
 	) {
 		uint256 initialGas = gasleft();
 		_;
-		_refundGas(initialGas, tokenPriceInWei, uuid, signer, token, forSubscription, overhead);
+		_refundGas(initialGas, tokenPriceInWei, uuid, signer, token, forSubscription, overhead, bestEffort);
 	}
 
 	// ====================================================================
@@ -263,7 +265,8 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		address signer,
 		address token,
 		bool forSubscription,
-		uint32 overhead
+		uint32 overhead,
+		bool bestEffort
 	) internal returns (uint256) {
 		uint256 gasRefundInTokens = _computeRefundGas(initialGas, tokenPriceInWei, overhead);
 
@@ -281,8 +284,16 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			}
 
 			address proxy = factory.predictProxy(uuid);
-			QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens);
-			unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
+
+			// For some cases, (eg increasing allowance or updating max Amount per cycle we don't enforce the gas refund to prevent the user being stuck in a state where they can't update their subscription. In these cases, we try to pull the gas refund but don't revert if it fails.)
+			if (bestEffort) {
+				try QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens) {
+					unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
+				} catch {}
+			} else {
+				QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens);
+				unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
+			}
 		} else {
 			// One-time payment path: QBitFlow itself is the Permit2 spender (no proxy
 			// needed for one-shot transfers — proxies only exist for subscriptions where
@@ -478,11 +489,12 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Permit2Data calldata permit2Data,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, false, 0)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, false, 0, false)
 	{
 		if (data.to == address(0) || data.tokenAddress == address(0) || data.to == data.from) revert InvalidAddress();
 
 		_validateFeeRecipients(data.to, fees.organizationFee, fees.referrerFee);
+
 
 		Amounts memory amounts = calculateFee(data.amount, fees);
 
@@ -495,6 +507,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		IERC20 token = IERC20(data.tokenAddress);
 
 		IPermit2(PERMIT2_ADDRESS).transferFrom(data.from, address(this), _ensureUint160(data.amount), data.tokenAddress);
+
 
 		// Distribute fees to platform owner, organization and referrer (if applicable), then the remainder to the merchant.
 		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount);
@@ -614,7 +627,8 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			terms.data.from,
 			terms.data.tokenAddress,
 			true,
-			terms.mode == SettleMode.Regular ? CREATE_REGULAR_OVERHEAD : CREATE_PAYG_OVERHEAD
+			terms.mode == SettleMode.Regular ? CREATE_REGULAR_OVERHEAD : CREATE_PAYG_OVERHEAD,
+			false
 		)
 	{
 		Data calldata data = terms.data;
@@ -741,7 +755,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		amounts = calculateFee(data.amount, fees);
 
 		IERC20 token = IERC20(data.tokenAddress);
-
+		
 		QBitFlowProxy(proxy).pull(data.tokenAddress, subscription.signer, address(this), data.amount);
 		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount);
 		if (amounts.orgFeeAmount > 0) {
@@ -805,7 +819,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Fee calldata fees,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, EXECUTE_OVERHEAD)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, EXECUTE_OVERHEAD, false)
 	{
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -845,7 +859,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		bytes32 receiptsMerkleRoot,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_X402_OVERHEAD)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_X402_OVERHEAD, false)
 	{
 		uint256 initialGas = gasleft();
 
@@ -874,7 +888,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		if (subscription.stopped) {
 			// Manual gas refund BEFORE deletion — the modifier's later _refundGas will hit
 			// `!active` after deletion and return immediately.
-			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_X402_OVERHEAD);
+			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_X402_OVERHEAD, false);
 			delete(subscriptions[data.uuid]);
 			emit SubscriptionCancelled(data.uuid);
 		}
@@ -893,7 +907,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		bytes calldata merchantSig,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_REPORT_OVERHEAD)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_REPORT_OVERHEAD, false)
 	{
 		uint256 initialGas = gasleft();
 
@@ -935,7 +949,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		);
 
 		if (subscription.stopped) {
-			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_REPORT_OVERHEAD);
+			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_REPORT_OVERHEAD, false);
 			delete(subscriptions[data.uuid]);
 			emit SubscriptionCancelled(data.uuid);
 		}
@@ -1011,7 +1025,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			);
 
 			if (subscription.stopped) {
-				_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_ROTATE_OVERHEAD);
+				_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_ROTATE_OVERHEAD, false);
 				delete(subscriptions[uuid]);
 				emit SubscriptionCancelled(uuid);
 				return;
@@ -1039,7 +1053,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 		// Manual gas refund — overhead differs by branch (warm vs cold Permit2 SLOADs).
 		uint32 overhead = doAtomicSettle ? ROTATE_ATOMIC_OVERHEAD : ROTATE_PLAIN_OVERHEAD;
-		_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, overhead);
+		_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, overhead, false);
 	}
 
 	// ====================================================================
@@ -1101,7 +1115,6 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	///      should be at least `currentCycleUsed + 2 * expected_gas_refund_tokens`
 	///      to comfortably cover the in-flight refund + a normal-load settle next cycle.
 	function updateMaxAmountPerCycle(
-		bytes16 uuid,
 		Data calldata data,
 		uint32 frequency,
 		OrganizationFee calldata organizationFee,
@@ -1112,9 +1125,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Signature calldata signature,
 		uint256 tokenPriceInWei
 	) external override onlyOwner nonReentrant
-		gasRefund(tokenPriceInWei, uuid, data.from, data.tokenAddress, true, UPDATE_MAX_OVERHEAD)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, UPDATE_MAX_OVERHEAD, true)
 	{
-		Subscription storage subscription = subscriptions[uuid];
+		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
 		if (data.from != subscription.signer) revert InvalidSigner();
 
@@ -1125,7 +1138,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		_consumeNonce(subscription.signer, nonce);
 
 		_validateSignature(
-			abi.encode(UPDATE_MAX_AMOUNT_TYPEHASH, uuid, newMaxAmountPerCycle, nonce),
+			abi.encode(UPDATE_MAX_AMOUNT_TYPEHASH, data.uuid, newMaxAmountPerCycle, nonce),
 			subscription.signer, signature
 		);
 
@@ -1151,7 +1164,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			data.to,
 			data.tokenAddress,
 			frequency,
-			uuid,
+			data.uuid,
 			organizationFee.organization,
 			referrerFee.referrer,
 			referrerFee.feeBps,
@@ -1161,7 +1174,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			newMaxAmountPerCycle
 		)));
 
-		emit MaxAmountPerCycleUpdated(uuid, newMaxAmountPerCycle);
+		emit MaxAmountPerCycleUpdated(data.uuid, newMaxAmountPerCycle);
 	}
 
 	// ====================================================================
@@ -1185,7 +1198,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Permit2Data calldata permit2Data,
 		uint256 tokenPriceInWei
 	) external override onlyOwner nonReentrant
-		gasRefund(tokenPriceInWei, uuid, subscriptions[uuid].signer, permit2Data.permit.details.token, true, EXTEND_OVERHEAD)
+		gasRefund(tokenPriceInWei, uuid, subscriptions[uuid].signer, permit2Data.permit.details.token, true, EXTEND_OVERHEAD, true)
 	{
 		Subscription storage subscription = subscriptions[uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -1210,20 +1223,6 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 	function getSubscription(bytes16 uuid) external view override returns (Subscription memory) {
 		return subscriptions[uuid];
-	}
-
-	function getSubscriptionState(bytes16 uuid) external view override returns (
-		address signer,
-		uint64 nextNonce,
-		uint256 nextPaymentDue,
-		uint256 maxAmountPerCycle,
-		uint256 currentCycleUsed,
-		bool active,
-		bool stopped,
-		SettleMode mode
-	) {
-		Subscription storage s = subscriptions[uuid];
-		return (s.signer, s.nextNonce, s.nextPaymentDue, s.maxAmountPerCycle, s.currentCycleUsed, s.active, s.stopped, s.mode);
 	}
 
 	function getNextNonce(bytes16 uuid) external view override returns (uint64) {

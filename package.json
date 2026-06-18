@@ -5,11 +5,12 @@
 	},
 	"dependencies": {
 		"dotenv": "^17.2.2",
-		"solc": "^0.8.35"
+		"solc": "^0.8.35",
+		"solidity-analyzer": "^1.0.0"
 	},
 	"description": "QBitFlow is a decentralized payment system that enables non-custodial one-time payments and recurring subscriptions on Ethereum. Built with security and user experience in mind, QBitFlow allows users to pay in ERC20 tokens without holding ETH for gas fees, through an innovative gas refund mechanism.",
 	"devDependencies": {
-		"@nomicfoundation/hardhat-toolbox": "^6.1.0",
+		"@nomicfoundation/hardhat-toolbox": "6.1.2",
 		"@nomicfoundation/solidity-analyzer-darwin-arm64": "^0.1.2",
 		"@openzeppelin/contracts": "^5.4.0",
 		"ethers": "^6.15.0",

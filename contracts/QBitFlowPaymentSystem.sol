@@ -10,6 +10,7 @@ import "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 import { IPermit2, PERMIT2_ADDRESS } from "./interfaces/IPermit2.sol";
+import { IERC3009 } from "./interfaces/IERC3009.sol";
 import { QBitFlowProxy } from "./proxy/QBitFlowProxy.sol";
 import { QBitFlowProxyFactory } from "./proxy/QBitFlowProxyFactory.sol";
 
@@ -51,20 +52,20 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	//   - extendAllowance is a new function with no v1 baseline
 	// Tuned via gasRefund.spec.js (v2 first pass). Iterate further to tighten to [0.98, 1.15].
 	// Two CREATE overheads because Regular bills the first cycle in the body (more body gas,
-	// less overhead needed); PAYG (X402/MerchantReport) skips the initial bill (less body gas,
+	// less overhead needed); PAYG (X402/MerchantX402) skips the initial bill (less body gas,
 	// more overhead needed).
 	uint32 private constant CREATE_REGULAR_OVERHEAD = 12_000;   // createSubscription (Regular)
-	uint32 private constant CREATE_PAYG_OVERHEAD = 74_000;      // createSubscription (X402/MerchantReport)
+	uint32 private constant CREATE_PAYG_OVERHEAD = 74_000;      // createSubscription (X402/MerchantX402)
 	uint32 private constant EXECUTE_OVERHEAD = 0;               // executeSubscription
 	uint32 private constant SETTLE_X402_OVERHEAD = 4_000;       // settleX402Batch
-	uint32 private constant SETTLE_REPORT_OVERHEAD = 6_500;     // settleMerchantReport
+	uint32 private constant SETTLE_MERCHANT_X402_OVERHEAD = 4_000;   // settleMerchantX402Batch (re-tune via gas harness)
 	uint32 private constant UPDATE_MAX_OVERHEAD = 58_000;       // updateMaxAmountPerCycle (digest re-hash + nonce)
 	uint32 private constant EXTEND_OVERHEAD = 44_000;           // extendAllowance (Permit2 sig consume)
-	uint32 private constant ROTATE_PLAIN_OVERHEAD = 59_500;     // rotateSessionSigner (plain)
-	uint32 private constant ROTATE_ATOMIC_OVERHEAD = 8_000;     // rotateSessionSigner (atomic settle, warm Permit2 slots)
+	uint32 private constant ROTATE_PLAIN_OVERHEAD = 59_500;     // rotate*Signer (plain)
+	uint32 private constant ROTATE_ATOMIC_OVERHEAD = 8_000;     // rotate*Signer (atomic settle, warm Permit2 slots)
 	uint32 private constant STOPPED_CLOSE_X402_OVERHEAD = 170_000;       // manual refund in x402 final-billing
-	uint32 private constant STOPPED_CLOSE_REPORT_OVERHEAD = 160_000;     // manual refund in MerchantReport final-billing
-	uint32 private constant STOPPED_CLOSE_ROTATE_OVERHEAD = 190_000;     // manual refund in rotateSessionSigner stopped close
+	uint32 private constant STOPPED_CLOSE_MERCHANT_X402_OVERHEAD = 170_000;   // manual refund in MerchantX402 final-billing (re-tune)
+	uint32 private constant STOPPED_CLOSE_ROTATE_OVERHEAD = 190_000;     // manual refund in rotate*Signer stopped close
 
 	// Per-call cap on how much updateMaxAmountPerCycle can raise the cap.
 	// 30000 / 10000 = 3x. Phishing protection that makes "trick the user into approving an
@@ -115,36 +116,32 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		"BatchAttestation(bytes16 uuid,uint64 firstNonce,uint64 lastNonce,uint256 totalAmount,bytes32 receiptsMerkleRoot)"
 	);
 
-	bytes32 private constant USAGE_REPORT_TYPEHASH = keccak256(
-		"UsageReport(bytes16 uuid,uint64 nonce,uint64 expiry,uint256 amount,bytes32 dataHash)"
-	);
-
 	bytes32 private constant ROTATE_SESSION_SIGNER_TYPEHASH = keccak256(
 		"rotateSessionSigner(bytes16 uuid,address newSessionSigner,uint256 nonce)"
 	);
 
 	// x402 one-shot payment receipt — bound to the Permit2 PermitTransferFrom sig via
-	// the witness pattern. Binds destination + amount + fee config + requestHash so the
-	// facilitator can't modify any of them after the user signs.
-	bytes32 private constant X402_RECEIPT_TYPEHASH = keccak256(
-		"X402Receipt(bytes16 uuid,address to,address tokenAddress,uint256 amount,uint16 feeBps,address organization,uint16 orgFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes32 requestHash)"
-	);
-
-	// Permit2 witnessTypeString format:
-	//   "<WitnessTypeName> witness)<dependencies-in-alphabetical-order>"
-	// Per EIP-712, when multiple struct types are referenced, their definitions must be
-	// listed in alphabetical order. Here: TokenPermissions (T) BEFORE X402Receipt (X).
-	// SDKs producing Permit2 sigs via `signTypedData` enforce this sort and will produce
-	// mismatched hashes if the contract's string disagrees with the SDK's ordering.
-	string private constant X402_WITNESS_TYPE_STRING =
-		"X402Receipt witness)TokenPermissions(address token,uint256 amount)X402Receipt(bytes16 uuid,address to,address tokenAddress,uint256 amount,uint16 feeBps,address organization,uint16 orgFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes32 requestHash)";
-
-	// processX402PaymentExact uses manual gas accounting (no modifier wrapping) — see
-	// the function body for why. This constant fills the off-body envelope, which is
-	// larger than usual because the gasleft() snapshot is taken BEFORE the 4 safeTransfer
-	// distribution legs + 2 emits + nonReentrant epilogue (all of which run AFTER refund
-	// computation). Tune via the gas-refund harness.
+	// processX402PaymentExact uses manual gas accounting (no modifier wrapping). This constant
+	// fills the off-body envelope: the gasleft() snapshot for the anti-inflation guard is taken
+	// BEFORE the distribution legs + emits, so the overhead covers that post-snapshot work.
+	// Tune via the gas-refund harness.
 	uint32 private constant X402_EXACT_OVERHEAD = 30_000;
+
+	// x402: max factor (bps) by which the operator-supplied `gasAmount` may exceed the actual
+	// on-chain gas cost — buffer for quote-vs-actual drift. 15000 = 1.5×. Guards against the
+	// operator inflating the gas slice to swallow the merchant's payout.
+	uint16 private constant MAX_GAS_CLAIM_FACTOR_BPS = 15000;
+
+	// processTokenPayment witness — the user's single Permit2 SignatureTransfer signature commits
+	// the merchant, exact amount (service + gas), fee split, gas slice, and uuid via this witness,
+	// so a compromised operator cannot redirect the payout or re-fee it. The off-chain SDK MUST
+	// build the EIP-712 witness with this exact field order / type string (real Permit2 verifies it;
+	// the test MockPermit2 stubs sig verification).
+	bytes32 private constant TOKEN_PAYMENT_WITNESS_TYPEHASH = keccak256(
+		"TokenPayment(address to,address token,uint256 amount,uint256 gasAmount,uint16 platformFeeBps,address organization,uint16 organizationFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes16 uuid)"
+	);
+	string private constant TOKEN_PAYMENT_WITNESS_TYPE_STRING =
+		"TokenPayment witness)TokenPayment(address to,address token,uint256 amount,uint256 gasAmount,uint16 platformFeeBps,address organization,uint16 organizationFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline,bytes16 uuid)TokenPermissions(address token,uint256 amount)";
 
 	// --- Constructor ---
 	constructor(address _cosigner) EIP712("QBitFlow", "1") {
@@ -180,13 +177,12 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		bytes16 uuid,
 		address signer,
 		address token,
-		bool forSubscription,
 		uint32 overhead,
 		bool bestEffort
 	) {
 		uint256 initialGas = gasleft();
 		_;
-		_refundGas(initialGas, tokenPriceInWei, uuid, signer, token, forSubscription, overhead, bestEffort);
+		_refundGas(initialGas, tokenPriceInWei, uuid, signer, token, overhead, bestEffort);
 	}
 
 	// ====================================================================
@@ -228,16 +224,6 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		unchecked { nonces[signer] = expected + 1; }
 	}
 
-	function withdrawFromContract(address token, uint256 amount) external onlyOwner {
-		SafeERC20.safeTransfer(IERC20(token), owner, amount);
-	}
-
-	function _ensureUint160(uint256 value) internal pure returns (uint160) {
-		if (value > type(uint160).max) revert Overflow();
-		return uint160(value);
-	}
-
-
 	// ====================================================================
 	// Gas refund (token transfer from user to operator)
 	// ====================================================================
@@ -258,49 +244,42 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	/// @dev Pulls `gasUsed * tx.gasprice` (converted to tokens via `tokenPriceInWei`) from
 	///      the user to the operator. Caller must guarantee a real refund happens — there's
 	///      no try/catch, no `GasRefundFailed` event; any failure reverts the whole tx.
+	/// @dev Only subscriptions use the gas-refund modifier now — one-time payments
+	///      (`processTokenPayment` / `processX402PaymentExact`) fund gas from a slice of the
+	///      user-signed amount instead. The refund is pulled from the per-sub proxy.
 	function _refundGas(
 		uint256 initialGas,
 		uint256 tokenPriceInWei,
 		bytes16 uuid,
 		address signer,
 		address token,
-		bool forSubscription,
 		uint32 overhead,
 		bool bestEffort
 	) internal returns (uint256) {
 		uint256 gasRefundInTokens = _computeRefundGas(initialGas, tokenPriceInWei, overhead);
 
-		if (forSubscription) {
-			Subscription storage subscription = subscriptions[uuid];
-			// If the sub was cancelled in-flow (PAYG final-billing), the caller invoked
-			// _refundGas() explicitly BEFORE deletion. The modifier's later auto-refund
-			// would have nothing to charge against — early-return cleanly.
-			if (!subscription.active) return gasRefundInTokens;
+		Subscription storage subscription = subscriptions[uuid];
+		// If the sub was cancelled in-flow (PAYG final-billing), the caller invoked
+		// _refundGas() explicitly BEFORE deletion. The modifier's later auto-refund
+		// would have nothing to charge against — early-return cleanly.
+		if (!subscription.active) return gasRefundInTokens;
 
 
-			// Enforce the per-cycle cap, which includes the gas fees
-			if (subscription.currentCycleUsed + gasRefundInTokens > subscription.maxAmountPerCycle) {
-				revert MaxAmountPerCycleExceeded();
-			}
+		// Enforce the per-cycle cap, which includes the gas fees
+		if (subscription.currentCycleUsed + gasRefundInTokens > subscription.maxAmountPerCycle) {
+			revert MaxAmountPerCycleExceeded();
+		}
 
-			address proxy = factory.predictProxy(uuid);
+		address proxy = factory.predictProxy(uuid);
 
-			// For some cases, (eg increasing allowance or updating max Amount per cycle we don't enforce the gas refund to prevent the user being stuck in a state where they can't update their subscription. In these cases, we try to pull the gas refund but don't revert if it fails.)
-			if (bestEffort) {
-				try QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens) {
-					unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
-				} catch {}
-			} else {
-				QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens);
+		// For some cases, (eg increasing allowance or updating max Amount per cycle we don't enforce the gas refund to prevent the user being stuck in a state where they can't update their subscription. In these cases, we try to pull the gas refund but don't revert if it fails.)
+		if (bestEffort) {
+			try QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens) {
 				unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
-			}
+			} catch {}
 		} else {
-			// One-time payment path: QBitFlow itself is the Permit2 spender (no proxy
-			// needed for one-shot transfers — proxies only exist for subscriptions where
-			// per-sub allowance isolation matters).
-			uint160 castGasRefundInTokens = _ensureUint160(gasRefundInTokens);
-
-			IPermit2(PERMIT2_ADDRESS).transferFrom(signer, owner, castGasRefundInTokens, token);
+			QBitFlowProxy(proxy).pull(token, signer, owner, gasRefundInTokens);
+			unchecked { subscription.currentCycleUsed += gasRefundInTokens; }
 		}
 
 		emit GasRefundProcessed(uuid, gasRefundInTokens);
@@ -483,43 +462,67 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// One-time payment — ERC20 via Permit2
 	// ====================================================================
 
+	/// @notice One-time ERC20 payment, trustless via Permit2 SignatureTransfer + witness. The user
+	///         signs ONE Permit2 message whose witness binds the merchant (`data.to`), the exact
+	///         `data.amount` (= service + `gasAmount`), the full fee split, the gas slice, and the
+	///         uuid — so a compromised operator cannot redirect the payout, re-fee it, or change the
+	///         amount. The gas is folded into the signed amount (one-shot SignatureTransfer can't do
+	///         a second pull): the contract carves out `gasAmount` for the operator and splits the
+	///         remainder, exactly like `processX402PaymentExact`.
+	/// @dev Manual gas accounting (no `gasRefund` modifier). The anti-inflation guard caps `gasAmount`
+	///      at the actual gas cost × the safety factor, so even a user-signed `gasAmount` can't be
+	///      inflated past reality.
 	function processTokenPayment(
 		Data calldata data,
 		Fee calldata fees,
-		Permit2Data calldata permit2Data,
+		uint256 gasAmount,
+		Permit2WitnessData calldata permitData,
 		uint256 tokenPriceInWei
-	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, false, 0, false)
-	{
-		if (data.to == address(0) || data.tokenAddress == address(0) || data.to == data.from) revert InvalidAddress();
+	) external override nonReentrant onlyOwner {
+		uint256 initialGas = gasleft();
 
-		_validateFeeRecipients(data.to, fees.organizationFee, fees.referrerFee);
+		// The user's single Permit2 signature commits all of these via the witness. The on-chain
+		// requires below ensure the pulled token/amount match what the witness (and the split) use.
+		if (permitData.permit.permitted.token != data.tokenAddress) revert InvalidAddress();
+		if (permitData.permit.permitted.amount != data.amount) revert AmountMismatch();
 
+		bytes32 witness = keccak256(abi.encode(
+			TOKEN_PAYMENT_WITNESS_TYPEHASH,
+			data.to,
+			data.tokenAddress,
+			data.amount,
+			gasAmount,
+			fees.platformFeeBps,
+			fees.organizationFee.organization,
+			fees.organizationFee.feeBps,
+			fees.referrerFee.referrer,
+			fees.referrerFee.feeBps,
+			fees.referrerFee.deadline,
+			data.uuid
+		));
 
-		Amounts memory amounts = calculateFee(data.amount, fees);
+		// Pull the full signed amount into this contract (no proxy — QBitFlow is the spender for
+		// one-time payments). permitWitnessTransferFrom binds the witness into the user's signature.
+		IPermit2(PERMIT2_ADDRESS).permitWitnessTransferFrom(
+			permitData.permit,
+			IPermit2.SignatureTransferDetails({ to: address(this), requestedAmount: data.amount }),
+			data.from,
+			witness,
+			TOKEN_PAYMENT_WITNESS_TYPE_STRING,
+			permitData.signature
+		);
 
-		// No proxy needed for one-time payments — QBitFlow is the Permit2 spender directly.
-		// (Proxies only exist for subscriptions, where per-sub allowance isolation matters
-		// because multiple concurrent subs can share a (user, token) pair.)
-		if (permit2Data.permit.spender != address(this)) revert InvalidProxy();
-		IPermit2(PERMIT2_ADDRESS).permit(data.from, permit2Data.permit, permit2Data.signature);
+		Amounts memory amounts = _splitAndPay(data, fees, gasAmount);
 
-		IERC20 token = IERC20(data.tokenAddress);
-
-		IPermit2(PERMIT2_ADDRESS).transferFrom(data.from, address(this), _ensureUint160(data.amount), data.tokenAddress);
-
-
-		// Distribute fees to platform owner, organization and referrer (if applicable), then the remainder to the merchant.
-		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount);
-
-		if (amounts.orgFeeAmount > 0) {
-			SafeERC20.safeTransfer(token, fees.organizationFee.organization, amounts.orgFeeAmount);
+		// Anti-inflation guard: the operator's gas slice can't exceed the actual gas cost (in tokens,
+		// capped by MAX_GAS_REFUND_WEI) × the safety factor. Snapshot taken at entry (before the pull,
+		// the dominant cost); X402_EXACT_OVERHEAD covers the post-snapshot split legs.
+		uint256 effectiveGas = _computeRefundGas(initialGas, tokenPriceInWei, X402_EXACT_OVERHEAD);
+		if (gasAmount > (effectiveGas * MAX_GAS_CLAIM_FACTOR_BPS) / FEE_DENOMINATOR) {
+			revert GasClaimExceedsActual();
 		}
-		if (amounts.referralFeeAmount > 0) {
-			SafeERC20.safeTransfer(token, fees.referrerFee.referrer, amounts.referralFeeAmount);
-		}
-		SafeERC20.safeTransfer(token, data.to, amounts.merchantAmount);
 
+		emit GasRefundProcessed(data.uuid, gasAmount);
 		emit PaymentProcessed(data.uuid, data.from, data.to, data.tokenAddress, amounts);
 	}
 
@@ -527,92 +530,117 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// x402 one-shot — exact-amount scheme
 	// ====================================================================
 
-	/// @dev Manual gas accounting (no `gasRefund` modifier) because:
-	///   - The Permit2 sig is SignatureTransfer (one-shot), so we can't do a separate
-	///     transferFrom for the gas refund — the nonce is consumed by the first pull.
-	///   - Solution: roll the gas refund into the principal. The user signs ONE amount
-	///     that covers (merchant payout + platform/org/referrer fees + operator's gas).
-	///     The witness binds the fee structure, so the user knows exactly the breakdown
-	///     they're authorizing.
+	/// @notice Conventional-x402 (EIP-3009) one-shot payment. The payer signs a STANDARD
+	///         `TransferWithAuthorization` sending `data.amount` to THIS contract — produced by
+	///         any x402 client, no QBitFlow SDK. The backend quotes `data.amount = service +
+	///         gasAmount`; the contract carves out `gasAmount` for the operator and splits the
+	///         remainder (`amount - gasAmount`) into platform/org/referrer fees + merchant.
+	/// @dev TRUSTED-MERCHANT PATH (by design). The EIP-3009 signature only binds `to = address(this)`
+	///      and `value = data.amount`; the merchant (`data.to`), fee split, and `gasAmount` are
+	///      operator-asserted (NOT user-signed). This is the inherent cost of staying compatible with
+	///      a vanilla x402 SDK while doing the fee split on-chain — vanilla-SDK compatibility and
+	///      merchant-trustlessness can't coexist on the EIP-3009-to-contract scheme. Integrators who
+	///      need the merchant/fees bound to the user's signature MUST use `processTokenPayment`
+	///      (Permit2 SignatureTransfer + witness), which is trustless and works for any ERC20.
+	///      Manual gas accounting (no `gasRefund` modifier): the gas is funded entirely from
+	///      `gasAmount` (a slice of the user-signed amount), not a separate pull. Replay is
+	///      enforced by the token's EIP-3009 nonce map.
 	function processX402PaymentExact(
 		Data calldata data,
 		Fee calldata fees,
-		X402PaymentAuth calldata auth,
+		uint256 gasAmount,
+		Eip3009Auth calldata auth,
+		bytes32 requestHash,
 		uint256 tokenPriceInWei
 	) external override onlyOwner nonReentrant {
 		uint256 initialGas = gasleft();
 
+		// Pull the full user-signed amount into this contract. The payer's EIP-3009 signature
+		// binds `to = address(this)` and `value = data.amount`; the token verifies both, so the
+		// facilitator cannot redirect or change the amount.
+		IERC3009(data.tokenAddress).transferWithAuthorization(
+			data.from, address(this), data.amount,
+			auth.validAfter, auth.validBefore, auth.nonce, auth.signature
+		);
+
+		_distributeX402(data, fees, gasAmount, requestHash);
+
+		// Anti-inflation guard: the operator's claimed gas slice can't exceed the actual gas
+		// cost (in tokens, capped by MAX_GAS_REFUND_WEI) × the safety factor. Snapshot is taken
+		// after the dominant cost (the EIP-3009 pull); X402_EXACT_OVERHEAD covers the
+		// post-snapshot distribution legs.
+
+		// Computed once the distribution is done, so the gas slice is measured against the actual cost of the whole operation (pull + split). Reverts the entire tx if the operator tries to inflate the gas slice to swallow the merchant's payout.
+		uint256 effectiveGas = _computeRefundGas(initialGas, tokenPriceInWei, X402_EXACT_OVERHEAD);
+		if (gasAmount > (effectiveGas * MAX_GAS_CLAIM_FACTOR_BPS) / FEE_DENOMINATOR) {
+			revert GasClaimExceedsActual();
+		}
+	}
+
+	/// @notice Owner-only recovery: if the EIP-3009 authorization was front-run straight to the
+	///         token, `data.amount` lands here without the split running (and the consumed nonce
+	///         makes `processX402PaymentExact` revert). Distributes the funds the contract
+	///         already holds, with the same split math. No pull, no gas guard (operator-only;
+	///         the original gas is already spent).
+	function rescueX402(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount,
+		bytes32 requestHash
+	) external override onlyOwner nonReentrant {
+		_distributeX402(data, fees, gasAmount, requestHash);
+	}
+
+	/// @dev Shared x402 distribution: carve out `gasAmount` for the operator, split the rest.
+	///      `splitBase = amount - gasAmount`; fees are computed on `splitBase` (gas does NOT
+	///      inflate the fee base). The four legs sum exactly to `data.amount`:
+	///        owner ← platformFee + gasAmount; org ← orgFee; referrer ← referralFee;
+	///        merchant ← splitBase - platformFee - orgFee - referralFee.
+	function _distributeX402(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount,
+		bytes32 requestHash
+	) internal {
+		Amounts memory amounts = _splitAndPay(data, fees, gasAmount);
+
+		emit GasRefundProcessed(data.uuid, gasAmount);
+		emit X402PaymentProcessed(
+			data.uuid, data.from, data.to, data.tokenAddress,
+			amounts, gasAmount, requestHash
+		);
+	}
+
+	/// @dev Carve out `gasAmount` for the operator and split the rest. Shared by `_distributeX402`
+	///      (x402 one-shot) and the witness `processTokenPayment`. Assumes the funds are already in
+	///      this contract. The four legs sum exactly to `data.amount`:
+	///        owner ← platformFee + gasAmount; org ← orgFee; referrer ← referralFee;
+	///        merchant ← splitBase - platformFee - orgFee - referralFee.
+	function _splitAndPay(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount
+	) internal returns (Amounts memory amounts) {
 		if (data.to == address(0) || data.tokenAddress == address(0) || data.to == data.from) revert InvalidAddress();
 		_validateFeeRecipients(data.to, fees.organizationFee, fees.referrerFee);
 
-		// Permit2 amount MUST equal the user-asserted total — strict "exact" semantics.
-		if (auth.permit.permitted.token != data.tokenAddress) revert InvalidAddress();
-		if (auth.permit.permitted.amount != data.amount) revert AmountMismatch();
+		if (gasAmount >= data.amount) revert InsufficientAllowance();
 
-		Amounts memory amounts = calculateFee(data.amount, fees);
+		// Do not take the gas slice into account when computing the fee split — the operator's gas slice is not part of the service amount, so it does not dilute the merchant's net or the org/referrer fees.
+		uint256 splitBase = data.amount - gasAmount;
 
-		// Witness pattern: bind destination + amount + fee config + requestHash into
-		// the user's Permit2 signature. Facilitator can't change any of these post-sig.
-		bytes32 witness = keccak256(abi.encode(
-			X402_RECEIPT_TYPEHASH,
-			data.uuid,
-			data.to,
-			data.tokenAddress,
-			data.amount,
-			fees.platformFeeBps,
-			fees.organizationFee.organization,
-			fees.organizationFee.feeBps,
-			fees.referrerFee.referrer,
-			fees.referrerFee.feeBps,
-			fees.referrerFee.deadline,
-			auth.requestHash
-		));
-
-		// Pull the full signed amount to QBitFlow via Permit2.permitWitnessTransferFrom.
-		// Permit2 verifies the user's sig against the witness; mismatched fee config /
-		// destination / requestHash → sig verification fails.
-		IPermit2(PERMIT2_ADDRESS).permitWitnessTransferFrom(
-			auth.permit,
-			IPermit2.SignatureTransferDetails({ to: address(this), requestedAmount: data.amount }),
-			data.from,
-			witness,
-			X402_WITNESS_TYPE_STRING,
-			auth.signature
-		);
+		// Fees on the service amount only. calculateFee reverts if splitBase == 0.
+		amounts = calculateFee(splitBase, fees);
 
 		IERC20 token = IERC20(data.tokenAddress);
-
-		// Org + referrer transfers happen BEFORE the gas-refund snapshot — their gas is
-		// captured by `initialGas - gasleft()` inside `_computeRefundGas`. This keeps the
-		// post-snapshot work fixed (owner + merchant transfers + emits), so a single
-		// `X402_EXACT_OVERHEAD` constant covers BOTH "platform-only" and "with-extras"
-		// configurations within the gas-refund ratio envelope.
 		if (amounts.orgFeeAmount > 0) {
 			SafeERC20.safeTransfer(token, fees.organizationFee.organization, amounts.orgFeeAmount);
 		}
 		if (amounts.referralFeeAmount > 0) {
 			SafeERC20.safeTransfer(token, fees.referrerFee.referrer, amounts.referralFeeAmount);
 		}
-
-		// Gas refund (manual): `tx.gasprice * gasUsed` converted to tokens, capped by
-		// MAX_GAS_REFUND_WEI. Funded from the user's already-pulled amount (not a
-		// separate transfer).
-		uint256 gasRefundInTokens = _computeRefundGas(initialGas, tokenPriceInWei, X402_EXACT_OVERHEAD);
-
-		// Merchant must receive a positive amount after fees + gas refund.
-		uint256 totalDeductions = amounts.platformFeeAmount + amounts.orgFeeAmount + amounts.referralFeeAmount + gasRefundInTokens;
-		if (data.amount <= totalDeductions) revert InsufficientAllowance();
-		uint256 merchantAmount = data.amount - totalDeductions;
-
-		// Owner + merchant transfers happen AFTER the snapshot — covered by overhead constant.
-		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount + gasRefundInTokens);
-		SafeERC20.safeTransfer(token, data.to, merchantAmount);
-
-		emit GasRefundProcessed(data.uuid, gasRefundInTokens);
-		emit X402PaymentProcessed(
-			data.uuid, data.from, data.to, data.tokenAddress,
-			amounts, gasRefundInTokens, auth.requestHash
-		);
+		SafeERC20.safeTransfer(token, owner, amounts.platformFeeAmount + gasAmount);
+		SafeERC20.safeTransfer(token, data.to, amounts.merchantAmount);
 	}
 
 	// ====================================================================
@@ -626,7 +654,6 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 			terms.data.uuid,
 			terms.data.from,
 			terms.data.tokenAddress,
-			true,
 			terms.mode == SettleMode.Regular ? CREATE_REGULAR_OVERHEAD : CREATE_PAYG_OVERHEAD,
 			false
 		)
@@ -648,11 +675,14 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		if (mode == SettleMode.Regular && terms.sessionSigner != address(0)) revert InvalidAddress();
 		// PAYG modes: nothing prevents sessionSigner == 0 (user signs receipts directly).
 
-		_validateFeeRecipients(data.to, organizationFee, referrerFee);
-
 		if (referrerFee.feeBps > 0 && referrerFee.deadline <= block.timestamp) {
 			revert InvalidReferrerDeadline();
 		}
+
+		if (referrerFee.feeBps > MAX_FEE_REFERRER_BPS) revert ReferrerFeePercentageTooHigh();
+		
+		_validateFeeRecipients(data.to, organizationFee, referrerFee);
+
 
 		// Build the EIP-712 digest committing to the spend caps + structural terms.
 		bytes32 digest = _validateSignature(
@@ -703,7 +733,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 				s.nextPaymentDue, amounts, remainingAllowance
 			);
 		} else {
-			// X402 / MerchantReport: first bill happens at settle time (end of first period). Nothing else to do at create time, just emit the event.
+			// X402 / MerchantX402: first bill happens at settle time (end of first period). Nothing else to do at create time, just emit the event.
 		}
 
 		emit SubscriptionCreated(
@@ -774,7 +804,12 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	}
 
 	/// @dev Memory variant of _settle for the rotation-atomic-settle path (passes an
-	///      in-memory Data copy with the batch total). Identical logic otherwise.
+	///      in-memory Data copy with the batch total). Differs from `_settle` in the cap
+	///      accounting: it does NOT reset `currentCycleUsed` and checks the cap
+	///      CUMULATIVELY. Combined with the rotation path not advancing `nextPaymentDue`,
+	///      this means any number of rotate+atomic-settle calls within a period share a
+	///      single `maxAmountPerCycle` ceiling — a merchant (or anyone) cannot mint fresh
+	///      per-cycle headroom by rotating repeatedly.
 	function _settleMem(
 		Subscription storage subscription,
 		Data memory data,
@@ -783,9 +818,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	) internal returns (Amounts memory amounts, uint256 remainingAllowance) {
 		if (data.amount == 0) revert ZeroAmount();
 
-		subscription.currentCycleUsed = 0;
-
-		if (data.amount >= subscription.maxAmountPerCycle) {
+		// Cumulative cap (strict `>=` leaves headroom for the manual gas refund that the
+		// rotation path performs afterwards).
+		if (subscription.currentCycleUsed + data.amount >= subscription.maxAmountPerCycle) {
 			revert MaxAmountPerCycleExceeded();
 		}
 
@@ -819,7 +854,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Fee calldata fees,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, EXECUTE_OVERHEAD, false)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, EXECUTE_OVERHEAD, false)
 	{
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -859,13 +894,58 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		bytes32 receiptsMerkleRoot,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_X402_OVERHEAD, false)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, SETTLE_X402_OVERHEAD, false)
 	{
+		_settleBatch(
+			data, frequency, fees, sessionSigner, firstNonce, lastNonce, receiptsMerkleRoot,
+			tokenPriceInWei, SettleMode.X402, STOPPED_CLOSE_X402_OVERHEAD
+		);
+	}
+
+	// ====================================================================
+	// Settlement — MerchantX402 batched (merchant-attested PAYG)
+	// ====================================================================
+
+	function settleMerchantX402Batch(
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address sessionSigner,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
+		uint256 tokenPriceInWei
+	) external override nonReentrant onlyOwner
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, SETTLE_MERCHANT_X402_OVERHEAD, false)
+	{
+		_settleBatch(
+			data, frequency, fees, sessionSigner, firstNonce, lastNonce, receiptsMerkleRoot,
+			tokenPriceInWei, SettleMode.MerchantX402, STOPPED_CLOSE_MERCHANT_X402_OVERHEAD
+		);
+	}
+
+	/// @dev Shared body for the X402 / MerchantX402 batch settles — they differ only in the
+	///      mode gate and the emitted event. Both submit a merkle-root commitment over an
+	///      off-chain receipt set (user-signed receipts for X402, merchant-signed usage
+	///      reports for MerchantX402). The root is events-only; on-chain authorization is the
+	///      user-signed subscription digest + maxAmountPerCycle + Permit2 allowance + nonce.
+	function _settleBatch(
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address sessionSigner,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
+		uint256 tokenPriceInWei,
+		SettleMode expectedMode,
+		uint32 stoppedCloseOverhead
+	) internal {
 		uint256 initialGas = gasleft();
 
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
-		if (subscription.mode != SettleMode.X402) revert WrongSettleMode();
+		if (subscription.mode != expectedMode) revert WrongSettleMode();
 		if (block.timestamp < subscription.nextPaymentDue) revert PaymentNotDueYet();
 		if (firstNonce < subscription.nextNonce || lastNonce < firstNonce) revert InvalidNonceRange();
 
@@ -879,77 +959,24 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		subscription.nextPaymentDue = block.timestamp + frequency;
 
 		uint256 emittedRemaining = subscription.stopped ? 0 : remainingAllowance;
-		emit X402BatchSettled(
-			data.uuid, subscription.signer, data.tokenAddress,
-			receiptsMerkleRoot, firstNonce, lastNonce, 
-			subscription.nextPaymentDue, amounts, emittedRemaining
-		);
+		if (expectedMode == SettleMode.X402) {
+			emit X402BatchSettled(
+				data.uuid, subscription.signer, data.tokenAddress,
+				receiptsMerkleRoot, firstNonce, lastNonce,
+				subscription.nextPaymentDue, amounts, emittedRemaining
+			);
+		} else {
+			emit MerchantX402BatchSettled(
+				data.uuid, subscription.signer, data.tokenAddress,
+				receiptsMerkleRoot, firstNonce, lastNonce,
+				subscription.nextPaymentDue, amounts, emittedRemaining
+			);
+		}
 
 		if (subscription.stopped) {
 			// Manual gas refund BEFORE deletion — the modifier's later _refundGas will hit
 			// `!active` after deletion and return immediately.
-			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_X402_OVERHEAD, false);
-			delete(subscriptions[data.uuid]);
-			emit SubscriptionCancelled(data.uuid);
-		}
-	}
-
-	// ====================================================================
-	// Settlement — MerchantReport
-	// ====================================================================
-
-	function settleMerchantReport(
-		Data calldata data,
-		uint32 frequency,
-		Fee calldata fees,
-		address sessionSigner,
-		UsageReport calldata report,
-		bytes calldata merchantSig,
-		uint256 tokenPriceInWei
-	) external override nonReentrant onlyOwner
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, SETTLE_REPORT_OVERHEAD, false)
-	{
-		uint256 initialGas = gasleft();
-
-		Subscription storage subscription = subscriptions[data.uuid];
-		if (!subscription.active) revert SubscriptionNotActive();
-		if (subscription.mode != SettleMode.MerchantReport) revert WrongSettleMode();
-		if (block.timestamp < subscription.nextPaymentDue) revert PaymentNotDueYet();
-		if (data.from != subscription.signer) revert InvalidSigner();
-
-		_verifySubscriptionDigest(subscription, data, frequency, fees.organizationFee, fees.referrerFee, sessionSigner);
-
-		// Report integrity
-		if (report.uuid != data.uuid) revert AmountMismatch();
-		if (report.amount != data.amount) revert AmountMismatch();
-		if (report.nonce < subscription.nextNonce) revert InvalidNonceRange();
-		if (block.timestamp > report.expiry) revert PayloadExpired();
-
-		// Merchant signature — EOA (ECDSA) + EIP-1271 (smart accounts).
-		bytes32 reportDigest = _hashTypedDataV4(keccak256(abi.encode(
-			USAGE_REPORT_TYPEHASH,
-			report.uuid, report.nonce, report.expiry, report.amount, report.dataHash
-		)));
-		if (!SignatureChecker.isValidSignatureNow(data.to, reportDigest, merchantSig)) {
-			revert MerchantSignatureInvalid();
-		}
-
-		subscription.nextNonce = report.nonce + 1;
-
-		address proxy = factory.predictProxy(data.uuid);
-		(Amounts memory amounts, uint256 remainingAllowance) = _settle(subscription, data, fees, proxy);
-
-		subscription.nextPaymentDue = block.timestamp + frequency;
-
-		uint256 emittedRemaining = subscription.stopped ? 0 : remainingAllowance;
-		emit MerchantReportSettled(
-			data.uuid, subscription.signer, data.tokenAddress,
-			report.nonce, report.expiry, report.dataHash,
-			subscription.nextPaymentDue, amounts, emittedRemaining
-		);
-
-		if (subscription.stopped) {
-			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_REPORT_OVERHEAD, false);
+			_refundGas(initialGas, tokenPriceInWei, data.uuid, subscription.signer, data.tokenAddress, stoppedCloseOverhead, false);
 			delete(subscriptions[data.uuid]);
 			emit SubscriptionCancelled(data.uuid);
 		}
@@ -958,6 +985,31 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// ====================================================================
 	// Session signer rotation
 	// ====================================================================
+
+	/// @dev Rebuild the create-subscription digest with `newSessionSigner` and store it.
+	///      Extracted from `_rotate` to keep that function's stack shallow (viaIR).
+	function _rewriteDigest(
+		Subscription storage subscription,
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address newSessionSigner
+	) internal {
+		subscription.digest = _hashTypedDataV4(keccak256(abi.encode(
+			CREATE_SUBSCRIPTION_TYPEHASH,
+			data.to,
+			data.tokenAddress,
+			frequency,
+			data.uuid,
+			fees.organizationFee.organization,
+			fees.referrerFee.referrer,
+			fees.referrerFee.feeBps,
+			fees.referrerFee.deadline,
+			newSessionSigner,
+			uint8(subscription.mode),
+			subscription.maxAmountPerCycle
+		)));
+	}
 
 	function rotateSessionSigner(
 		bytes16 uuid,
@@ -972,34 +1024,87 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		bool doAtomicSettle,
 		uint256 tokenPriceInWei
 	) external override nonReentrant onlyOwner {
+		_rotate(
+			RotateVars(uuid, frequency, oldSessionSigner, newSessionSigner, nonce, doAtomicSettle, tokenPriceInWei, SettleMode.X402),
+			data, fees, userSig, settle
+		);
+	}
+
+	function rotateMerchantSigner(
+		bytes16 uuid,
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address oldSessionSigner,
+		address newSessionSigner,
+		uint256 nonce,
+		Signature calldata merchantSig,
+		RotateSettleArgs calldata settle,
+		bool doAtomicSettle,
+		uint256 tokenPriceInWei
+	) external override nonReentrant onlyOwner {
+		_rotate(
+			RotateVars(uuid, frequency, oldSessionSigner, newSessionSigner, nonce, doAtomicSettle, tokenPriceInWei, SettleMode.MerchantX402),
+			data, fees, merchantSig, settle
+		);
+	}
+
+	/// @dev Scalar args for `_rotate`, bundled to keep the parameter count low (viaIR stack).
+	struct RotateVars {
+		bytes16 uuid;
+		uint32 frequency;
+		address oldSessionSigner;
+		address newSessionSigner;
+		uint256 nonce;
+		bool doAtomicSettle;
+		uint256 tokenPriceInWei;
+		SettleMode expectedMode;
+	}
+
+	/// @dev Shared rotation body. Authority (who signs the rotation + the atomic-settle
+	///      attestation) is the subscriber for X402 and the merchant (`data.to`) for
+	///      MerchantX402. The atomic settle bypasses the period guard but does NOT roll the
+	///      period: it neither advances `nextPaymentDue` nor resets the per-cycle counter
+	///      (see `_settleMem`), so unlimited rotations can't bill past `maxAmountPerCycle`.
+	function _rotate(
+		RotateVars memory v,
+		Data calldata data,
+		Fee calldata fees,
+		Signature calldata sig,
+		RotateSettleArgs calldata settle
+	) internal {
 		// Manual gas refund (no modifier) because plain and atomic-settle paths have
 		// very different off-body envelopes (cold vs warm Permit2 SLOADs).
 		uint256 initialGas = gasleft();
 
-		Subscription storage subscription = subscriptions[uuid];
+		Subscription storage subscription = subscriptions[v.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
+		if (subscription.mode != v.expectedMode) revert WrongSettleMode();
 		if (data.from != subscription.signer) revert InvalidSigner();
 
-		_verifySubscriptionDigest(subscription, data, frequency, fees.organizationFee, fees.referrerFee, oldSessionSigner);
+		// Authority owns the key being rotated: subscriber for X402, merchant for MerchantX402.
+		address authority = v.expectedMode == SettleMode.X402 ? data.from : data.to;
 
-		_consumeNonce(data.from, nonce);
+		_verifySubscriptionDigest(subscription, data, v.frequency, fees.organizationFee, fees.referrerFee, v.oldSessionSigner);
+
+		_consumeNonce(authority, v.nonce);
 		_validateSignature(
-			abi.encode(ROTATE_SESSION_SIGNER_TYPEHASH, uuid, newSessionSigner, nonce),
-			data.from, userSig
+			abi.encode(ROTATE_SESSION_SIGNER_TYPEHASH, v.uuid, v.newSessionSigner, v.nonce),
+			authority, sig
 		);
 
-		if (doAtomicSettle) {
-			if (subscription.mode != SettleMode.X402) revert WrongSettleMode();
+		if (v.doAtomicSettle) {
 			if (settle.firstNonce < subscription.nextNonce || settle.lastNonce < settle.firstNonce) {
 				revert InvalidNonceRange();
 			}
 
-			// User attestation REQUIRED — authorizes bypassing the period guard.
+			// Attestation REQUIRED — authorizes bypassing the period guard. Signed by the
+			// authority (subscriber for X402, merchant for MerchantX402).
 			bytes32 attDigest = _hashTypedDataV4(keccak256(abi.encode(
 				BATCH_ATTESTATION_TYPEHASH,
-				uuid, settle.firstNonce, settle.lastNonce, settle.amount, settle.merkleRoot
+				v.uuid, settle.firstNonce, settle.lastNonce, settle.amount, settle.merkleRoot
 			)));
-			if (!SignatureChecker.isValidSignatureNow(subscription.signer, attDigest, settle.userAttestation)) {
+			if (!SignatureChecker.isValidSignatureNow(authority, attDigest, settle.attestation)) {
 				revert UserAttestationInvalid();
 			}
 
@@ -1009,51 +1114,53 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 				from: data.from,
 				to: data.to,
 				tokenAddress: data.tokenAddress,
-				uuid: uuid,
+				uuid: v.uuid,
 				amount: settle.amount
 			});
 
-			address proxy = factory.predictProxy(uuid);
+			address proxy = factory.predictProxy(v.uuid);
+			// _settleMem accumulates against the current cycle's cap and does NOT reset it — back-to-back
+			// rotations within a period share one `maxAmountPerCycle` ceiling.
 			(Amounts memory amounts, uint256 remainingAllowance) = _settleMem(subscription, settleData, fees, proxy);
-			subscription.nextPaymentDue = block.timestamp + frequency;
+
+			// Advance the period from now. Combined with the cumulative (non-reset) cap above, this
+			// caps total billing at `maxAmountPerCycle` per `frequency` window even across a period
+			// boundary: a normal settle can't fire right after this rotation (it's gated until the new
+			// due), closing the prior ~2× cap leak (relevant to MerchantX402, where the merchant signs
+			// the attestation). The accrued usage was billed here, so the shifted next-due is not a loss.
+			unchecked { subscription.nextPaymentDue = block.timestamp + v.frequency; }
 
 			uint256 emittedRemaining = subscription.stopped ? 0 : remainingAllowance;
-			emit X402BatchSettled(
-				uuid, subscription.signer, data.tokenAddress,
-				settle.merkleRoot, settle.firstNonce, settle.lastNonce, 
-				subscription.nextPaymentDue, amounts, emittedRemaining
-			);
+			if (v.expectedMode == SettleMode.X402) {
+				emit X402BatchSettled(
+					v.uuid, subscription.signer, data.tokenAddress,
+					settle.merkleRoot, settle.firstNonce, settle.lastNonce,
+					subscription.nextPaymentDue, amounts, emittedRemaining
+				);
+			} else {
+				emit MerchantX402BatchSettled(
+					v.uuid, subscription.signer, data.tokenAddress,
+					settle.merkleRoot, settle.firstNonce, settle.lastNonce,
+					subscription.nextPaymentDue, amounts, emittedRemaining
+				);
+			}
 
 			if (subscription.stopped) {
-				_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, STOPPED_CLOSE_ROTATE_OVERHEAD, false);
-				delete(subscriptions[uuid]);
-				emit SubscriptionCancelled(uuid);
+				_refundGas(initialGas, v.tokenPriceInWei, v.uuid, subscription.signer, data.tokenAddress, STOPPED_CLOSE_ROTATE_OVERHEAD, false);
+				delete(subscriptions[v.uuid]);
+				emit SubscriptionCancelled(v.uuid);
 				return;
 			}
 		}
 
 		// Recompute the NEW digest with the new signer and write to storage.
-		bytes32 newDigest = _hashTypedDataV4(keccak256(abi.encode(
-			CREATE_SUBSCRIPTION_TYPEHASH,
-			data.to,
-			data.tokenAddress,
-			frequency,
-			uuid,
-			fees.organizationFee.organization,
-			fees.referrerFee.referrer,
-			fees.referrerFee.feeBps,
-			fees.referrerFee.deadline,
-			newSessionSigner,
-			uint8(subscription.mode),
-			subscription.maxAmountPerCycle
-		)));
-		subscription.digest = newDigest;
+		_rewriteDigest(subscription, data, v.frequency, fees, v.newSessionSigner);
 
-		emit SessionSignerRotated(uuid, oldSessionSigner, newSessionSigner, doAtomicSettle);
+		emit SessionSignerRotated(v.uuid, v.oldSessionSigner, v.newSessionSigner, v.doAtomicSettle);
 
 		// Manual gas refund — overhead differs by branch (warm vs cold Permit2 SLOADs).
-		uint32 overhead = doAtomicSettle ? ROTATE_ATOMIC_OVERHEAD : ROTATE_PLAIN_OVERHEAD;
-		_refundGas(initialGas, tokenPriceInWei, uuid, subscription.signer, data.tokenAddress, true, overhead, false);
+		uint32 overhead = v.doAtomicSettle ? ROTATE_ATOMIC_OVERHEAD : ROTATE_PLAIN_OVERHEAD;
+		_refundGas(initialGas, v.tokenPriceInWei, v.uuid, subscription.signer, data.tokenAddress, overhead, false);
 	}
 
 	// ====================================================================
@@ -1063,6 +1170,11 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	function cancelSubscription(bytes16 uuid, Signature calldata signature) external override nonReentrant {
 		Subscription storage subscription = subscriptions[uuid];
 		if (!subscription.active) return;
+
+		// Regular only. PAYG (X402 / MerchantX402) subs must route through
+		// `cancelPayAsYouGoSubscription`; without this guard a PAYG subscriber could delete the sub
+		// before `nextPaymentDue` and escape the final-period accrued bill.
+		if (subscription.mode != SettleMode.Regular) revert WrongSettleMode();
 
 		_validateSignature(
 			abi.encode(CANCEL_SUBSCRIPTION_TYPEHASH, uuid),
@@ -1078,6 +1190,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature calldata signature) external override nonReentrant {
 		Subscription storage subscription = subscriptions[uuid];
 		if (!subscription.active || subscription.stopped) return;
+
+		// PAYG only. A Regular sub must route through `cancelSubscription` (matches Solana).
+		if (subscription.mode == SettleMode.Regular) revert WrongSettleMode();
 
 		_validateSignature(
 			abi.encode(CANCEL_SUBSCRIPTION_TYPEHASH, uuid),
@@ -1125,7 +1240,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Signature calldata signature,
 		uint256 tokenPriceInWei
 	) external override onlyOwner nonReentrant
-		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, true, UPDATE_MAX_OVERHEAD, true)
+		gasRefund(tokenPriceInWei, data.uuid, data.from, data.tokenAddress, UPDATE_MAX_OVERHEAD, true)
 	{
 		Subscription storage subscription = subscriptions[data.uuid];
 		if (!subscription.active) revert SubscriptionNotActive();
@@ -1198,7 +1313,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		Permit2Data calldata permit2Data,
 		uint256 tokenPriceInWei
 	) external override onlyOwner nonReentrant
-		gasRefund(tokenPriceInWei, uuid, subscriptions[uuid].signer, permit2Data.permit.details.token, true, EXTEND_OVERHEAD, true)
+		gasRefund(tokenPriceInWei, uuid, subscriptions[uuid].signer, permit2Data.permit.details.token, EXTEND_OVERHEAD, true)
 	{
 		Subscription storage subscription = subscriptions[uuid];
 		if (!subscription.active) revert SubscriptionNotActive();

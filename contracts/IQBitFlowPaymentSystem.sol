@@ -21,7 +21,10 @@ import { IPermit2 } from "./interfaces/IPermit2.sol";
 interface IQBitFlowPaymentSystem {
 
 	/// @dev Mode of settlement, bound to a subscription at creation. Immutable.
-	enum SettleMode { Regular, X402, MerchantReport }
+	///      MerchantX402 is merchant-attested PAYG: same batch machinery as X402, but the
+	///      merkle leaves are merchant-signed usage reports (the `sessionSigner` is the
+	///      merchant's key). Rotation of that key is merchant-authorized.
+	enum SettleMode { Regular, X402, MerchantX402 }
 
 	//////////////////// Errors \\\\\\\\\\\\\\\\\\\\
 
@@ -91,19 +94,17 @@ interface IQBitFlowPaymentSystem {
 	/// @dev Settlement function called on a sub with a different `mode`.
 	error WrongSettleMode();
 
-	/// @dev x402 / MerchantReport: `firstNonce < nextNonce` (rewind) or `lastNonce < firstNonce` (degenerate).
+	/// @dev x402 / MerchantX402: `firstNonce < nextNonce` (rewind) or `lastNonce < firstNonce` (degenerate).
 	error InvalidNonceRange();
 
 	/// @dev Receipt / report expiry has passed.
 	error PayloadExpired();
 
-	/// @dev User attestation (rotateSessionSigner atomic settle) doesn't recover to the subscriber.
+	/// @dev Atomic-settle batch attestation doesn't recover to the expected authority
+	///      (subscriber for X402, merchant for MerchantX402).
 	error UserAttestationInvalid();
 
-	/// @dev Merchant signature (MerchantReport) failed ECDSA or EIP-1271 verification.
-	error MerchantSignatureInvalid();
-
-	/// @dev Caller-asserted total doesn't match the report/receipt-set.
+	/// @dev Caller-asserted total doesn't match the receipt-set.
 	error AmountMismatch();
 
 	/// @dev Gas refund params are invalid (`tokenPriceInWei == 0`, or `gasUsed == 0`).
@@ -111,6 +112,10 @@ interface IQBitFlowPaymentSystem {
 
 	/// @dev `gasUsed * tx.gasprice > MAX_GAS_REFUND_WEI` — the immutable hard ceiling fired.
 	error GasRefundExceedsCap();
+
+	/// @dev x402: the operator-supplied `gasAmount` exceeds the actual gas cost × the safety
+	///      factor — guard against inflating the gas slice to swallow the merchant's payout.
+	error GasClaimExceedsActual();
 
 	/// @dev `updateMaxAmountPerCycle`: increase exceeds `currentMax * MAX_INCREASE_FACTOR_BPS / 10000`.
 	error MaxIncreaseExceeded();
@@ -183,14 +188,25 @@ interface IQBitFlowPaymentSystem {
 		bytes signature;
 	}
 
-	/// @dev Permit2 PermitTransferFrom (SignatureTransfer mode) + sig + the x402
-	///      request commitment. Used by `processX402PaymentExact`. The witness binds
-	///      destination, amount, fee config, and requestHash to the user's signature
-	///      so the facilitator can't modify any of them post-signature.
-	struct X402PaymentAuth {
+	/// @dev Permit2 SignatureTransfer (one-shot) PermitTransferFrom + the user's witness-bound
+	///      signature. Used by `processTokenPayment`: the witness commits the merchant, amount,
+	///      fee split, gas slice and uuid into the user's signature, so the operator cannot vary
+	///      them post-signature.
+	struct Permit2WitnessData {
 		IPermit2.PermitTransferFrom permit;
 		bytes signature;
-		bytes32 requestHash;  // hash of the x402 HTTP request being paid for
+	}
+
+	/// @dev EIP-3009 `TransferWithAuthorization` parameters for the x402 "exact" scheme.
+	///      The payer signs a STANDARD EIP-3009 authorization (any x402 client can produce it,
+	///      no QBitFlow SDK) transferring `value` to the QBitFlow contract; `value` and the
+	///      destination are bound by the token's own signature check. Replay is enforced by the
+	///      token's per-payer `nonce` authorization-state map.
+	struct Eip3009Auth {
+		uint256 validAfter;
+		uint256 validBefore;
+		bytes32 nonce;        // random 32-byte payment id (the x402 payment nonce)
+		bytes signature;      // EIP-3009 TransferWithAuthorization signature
 	}
 
 	struct Amounts {
@@ -220,42 +236,62 @@ interface IQBitFlowPaymentSystem {
 		Signature calldata ownerSignature
 	) external payable;
 
-	/// @notice Process a one-time ERC20 payment via Permit2 (AllowanceTransfer).
-	/// @dev QBitFlow itself is the Permit2 spender. The user's `permit2Data` grants
-	///      QBitFlow allowance for `data.amount` + headroom for the gas refund.
+	/// @notice Process a one-time ERC20 payment via Permit2 SignatureTransfer + witness (trustless).
+	/// @dev The user signs ONE Permit2 message whose witness binds the merchant (`data.to`), the
+	///      exact `data.amount` (= service + `gasAmount`), the fee split, the gas slice and the uuid,
+	///      so a compromised operator cannot redirect/re-fee/resize the payment. Gas is folded into
+	///      the signed amount; the contract carves out `gasAmount` and splits the remainder. The SDK
+	///      MUST build the witness with the contract's `TOKEN_PAYMENT_WITNESS` type string.
 	function processTokenPayment(
 		Data calldata data,
 		Fee calldata fees,
-		Permit2Data calldata permit2Data,
+		uint256 gasAmount,
+		Permit2WitnessData calldata permitData,
 		uint256 tokenPriceInWei
 	) external;
 
-	/// @dev Emitted when an x402 one-shot payment settles.
+	/// @dev Emitted when an x402 one-shot payment settles. `gasAmount` is the operator's gas
+	///      slice (carved out of `data.amount` before the fee split). `requestHash` is the
+	///      operator-supplied x402 HTTP-request commitment (events-only, for off-chain
+	///      X-PAYMENT correlation; not user-signed under the standard EIP-3009 scheme).
 	event X402PaymentProcessed(
 		bytes16 uuid,
 		address indexed from,
 		address indexed to,
 		address indexed mint,
 		Amounts amounts,
-		uint256 gasRefundInTokens,
+		uint256 gasAmount,
 		bytes32 requestHash
 	);
 
-	/// @notice Process a one-shot x402 payment (exact-amount scheme). Spec-aligned
-	///         with x402's `x402ExactPermit2Proxy`: the user signs a single-use
-	///         Permit2 PermitTransferFrom + a witness binding the destination,
-	///         amount, fee config, and HTTP request hash. The facilitator cannot
-	///         tamper with any witness-bound field.
-	/// @dev Single-use semantics: each `auth.permit.nonce` is consumed on success.
-	///      Concurrent x402 payments from the same user MUST use distinct nonces.
-	///      Gas refund is funded from the user-signed `permit.permitted.amount`
-	///      (rolled into the platform fee leg) — the merchant nets
-	///      `amount - feeAmount - orgFee - refFee - gasRefundInTokens`.
+	/// @notice Process a one-shot x402 payment (exact-amount, EIP-3009 scheme). The payer signs
+	///         a STANDARD EIP-3009 `TransferWithAuthorization` (USDC/EURC; any x402 client, no
+	///         QBitFlow SDK) sending `data.amount` to THIS contract. The backend quotes
+	///         `data.amount = serviceAmount + gasAmount`; the contract carves out `gasAmount`
+	///         (paid to the operator), splits the remainder (`splitBase = amount - gasAmount`)
+	///         into platform/org/referrer fees + merchant payout, and reverts if `gasAmount`
+	///         exceeds the actual gas cost × a safety factor (anti-inflation guard).
+	/// @dev Replay is enforced by the token's EIP-3009 nonce map. `transferWithAuthorization`
+	///      is submittable by anyone; if the auth is front-run straight to the token, this call
+	///      reverts (nonce used) and the stranded funds are recoverable via `rescueX402`.
 	function processX402PaymentExact(
 		Data calldata data,
 		Fee calldata fees,
-		X402PaymentAuth calldata auth,
+		uint256 gasAmount,
+		Eip3009Auth calldata auth,
+		bytes32 requestHash,
 		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Owner-only recovery for an x402 payment whose EIP-3009 authorization was
+	///         submitted directly to the token (front-run), landing `data.amount` in this
+	///         contract without running the split. Distributes funds the contract already
+	///         holds, using the same split math as `processX402PaymentExact` (no token pull).
+	function rescueX402(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount,
+		bytes32 requestHash
 	) external;
 
 	//////////////////// Subscription \\\\\\\\\\\\\\\\\\\\
@@ -286,23 +322,15 @@ interface IQBitFlowPaymentSystem {
 		address sessionSigner;
 	}
 
-	/// @dev Args for the optional atomic-settle inside `rotateSessionSigner`.
+	/// @dev Args for the optional atomic-settle inside the rotation functions.
 	///      Only used when `doAtomicSettle == true`; ignored otherwise.
 	struct RotateSettleArgs {
 		uint256 amount;
 		uint64 firstNonce;
 		uint64 lastNonce;
 		bytes32 merkleRoot;
-		bytes userAttestation;       // REQUIRED in this branch (period guard bypass)
-	}
-
-	/// @dev Merchant-signed usage report for the MerchantReport settle mode.
-	struct UsageReport {
-		bytes16 uuid;
-		uint64 nonce;
-		uint64 expiry;
-		uint256 amount;
-		bytes32 dataHash;
+		bytes attestation;           // REQUIRED in this branch (period guard bypass); signed by
+		                             // the subscriber for X402, the merchant for MerchantX402
 	}
 
 	/// @dev Unified sub-creation input. Same struct for all three SettleModes.
@@ -315,7 +343,8 @@ interface IQBitFlowPaymentSystem {
 		uint256 maxAmountPerCycle;
 		uint32 frequency;
 		SettleMode mode;
-		address sessionSigner;              // 0x0 for Regular; required for X402 / MerchantReport
+		address sessionSigner;              // 0x0 for Regular; required for X402 / MerchantX402
+		                                    // (the merchant's signing key for MerchantX402)
 		Permit2Data permit2Data;            // grants the per-sub proxy a Permit2 allowance
 		Fee fees;
 		Signature userSig;                  // QBitFlow EIP-712 sig over the rest
@@ -370,20 +399,23 @@ interface IQBitFlowPaymentSystem {
 		uint256 remainingAllowance
 	);
 
-	/// @dev Emitted when a merchant-signed usage report is settled.
-	event MerchantReportSettled(
+	/// @dev Emitted when a MerchantX402 batch is settled. Same shape as X402BatchSettled;
+	///      distinct event so off-chain indexers can tell merchant-attested settlements apart.
+	///      The merkle root commits to the merchant-signed usage-report set.
+	event MerchantX402BatchSettled(
 		bytes16 indexed uuid,
 		address indexed subscriber,
 		address indexed mint,
-		uint64 nonce,
-		uint64 expiry,
-		bytes32 dataHash,
+		bytes32 merkleRoot,
+		uint64 firstNonce,
+		uint64 lastNonce,
 		uint256 nextPaymentDue,
 		Amounts amounts,
 		uint256 remainingAllowance
 	);
 
-	/// @dev Emitted when the subscriber rotates the session signer.
+	/// @dev Emitted when the session signer is rotated (subscriber-authorized for X402,
+	///      merchant-authorized for MerchantX402).
 	event SessionSignerRotated(
 		bytes16 indexed uuid,
 		address oldSessionSigner,
@@ -406,7 +438,7 @@ interface IQBitFlowPaymentSystem {
 	/// @dev Emitted when the per-sub proxy's Permit2 allowance is extended.
 	event AllowanceExtended(bytes16 indexed uuid, uint160 newAmount, uint48 newExpiration);
 
-	/// @notice Create a new subscription. Unified entry for Regular / X402 / MerchantReport.
+	/// @notice Create a new subscription. Unified entry for Regular / X402 / MerchantX402.
 	function createSubscription(SubTerms calldata terms, uint256 tokenPriceInWei) external;
 
 	/// @notice Execute a Regular-mode subscription payment.
@@ -429,19 +461,23 @@ interface IQBitFlowPaymentSystem {
 		uint256 tokenPriceInWei
 	) external;
 
-	/// @notice Settle a merchant-signed usage report. EIP-1271 supported.
-	function settleMerchantReport(
+	/// @notice Settle a MerchantX402 batch via merkle-root commitment over merchant-signed
+	///         usage reports. Same shape as settleX402Batch; the sub must be MerchantX402 mode.
+	function settleMerchantX402Batch(
 		Data calldata data,
 		uint32 frequency,
 		Fee calldata fees,
 		address sessionSigner,
-		UsageReport calldata report,
-		bytes calldata merchantSig,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
 		uint256 tokenPriceInWei
 	) external;
 
-	/// @notice Rotate the session signer. Optionally settles a final x402 batch
-	///         under the OLD signer in the same tx (bypasses period guard).
+	/// @notice Rotate the session signer (X402 mode — subscriber-authorized). Optionally
+	///         settles a final batch under the OLD signer in the same tx. The atomic settle
+	///         bypasses the period guard but does NOT roll the period (no nextPaymentDue
+	///         advance, cumulative cap), so it cannot mint extra per-cycle headroom.
 	function rotateSessionSigner(
 		bytes16 uuid,
 		Data calldata data,
@@ -456,10 +492,27 @@ interface IQBitFlowPaymentSystem {
 		uint256 tokenPriceInWei
 	) external;
 
+	/// @notice Rotate the merchant's signing key (MerchantX402 mode — merchant-authorized).
+	///         Same shape and atomic-settle semantics as rotateSessionSigner, but the rotation
+	///         and the atomic-settle attestation are signed by the merchant (`data.to`).
+	function rotateMerchantSigner(
+		bytes16 uuid,
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address oldSessionSigner,
+		address newSessionSigner,
+		uint256 nonce,
+		Signature calldata merchantSig,
+		RotateSettleArgs calldata settle,
+		bool doAtomicSettle,
+		uint256 tokenPriceInWei
+	) external;
+
 	/// @notice User-signed cancel (Regular mode).
 	function cancelSubscription(bytes16 uuid, Signature calldata signature) external;
 
-	/// @notice User-signed cancel (X402 / MerchantReport — marks stopped, final-bill at next settle).
+	/// @notice User-signed cancel (X402 / MerchantX402 — marks stopped, final-bill at next settle).
 	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature calldata signature) external;
 
 	/// @notice Owner-forced cancel without user signature (disputes / chargebacks).
@@ -521,9 +574,6 @@ interface IQBitFlowPaymentSystem {
 	/// @notice View: current nonce for a signer (used in updateMaxAmount, updateOwner,
 	///         updateCosigner, rotateSessionSigner).
 	function nonceOf(address signer) external view returns (uint256);
-
-	/// @notice Withdraw accrued platform fees.
-	function withdrawFromContract(address token, uint256 amount) external;
 
 	//////////////////// Gas Refund \\\\\\\\\\\\\\\\\\\\
 

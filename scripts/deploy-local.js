@@ -159,6 +159,15 @@ async function main() {
 		const runtimeCode = await hre.ethers.provider.getCode(await instance.getAddress());
 		await hre.ethers.provider.send("hardhat_setCode", [PERMIT2_ADDRESS, runtimeCode]);
 	}
+
+
+	// Deploy mock ERC3009
+	// console.log("Deploying MockERC3009 to ERC3009 address...");
+	// const MockERC3009 = await hre.ethers.getContractFactory("MockERC3009");
+	// const instance = await MockERC3009.deploy();
+	// await instance.waitForDeployment();
+	// const runtimeCode = await hre.ethers.provider.getCode(await instance.getAddress());
+	// await hre.ethers.provider.send("hardhat_setCode", [ERC3009_ADDRESS, runtimeCode]);
 }
 
 main()

@@ -348,7 +348,7 @@ The operator (backend) submits the transaction and pays ETH gas, then is reimbur
 
 ## 🌐 x402 Integration
 
-For the vanilla x402 (EIP-3009) one-shot flow and the exact Permit2 witness wire-format the facilitator backend must produce, see [`x402-flow.md`](./x402-flow.md). In short:
+For the vanilla x402 (EIP-3009) one-shot flow and the exact Permit2 witness wire-format the facilitator backend must produce. In short:
 
 1. Client gets HTTP `402` with payment requirements (fee config + request hash).
 2. Client signs the Permit2 `PermitWitnessTransferFrom` (or a standard EIP-3009 authorization for the vanilla path).

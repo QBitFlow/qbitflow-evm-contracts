@@ -54,9 +54,9 @@ module.exports = {
 			},
 		},
 	},
-	// etherscan: {
-	// 	apiKey: process.env.ETHEREUM_ETHERSCAN_API_KEY, // optional for verification
-	// },
+	etherscan: {
+		apiKey: process.env.ETHEREUM_ETHERSCAN_API_KEY, // optional for verification
+	},
 	paths: {
 		sources: "./contracts",
 		tests: "./test",

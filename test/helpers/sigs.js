@@ -44,7 +44,7 @@ async function signCreateSubscription(
 	}
 	const domain = await getDomain(system);
 	const types = {
-		createSubscription: [
+		CreateSubscription: [
 			{ name: "merchant", type: "address" },
 			{ name: "tokenAddress", type: "address" },
 			{ name: "frequency", type: "uint32" },
@@ -93,7 +93,7 @@ async function signBatchAttestation(system, signer, { uuid, firstNonce, lastNonc
 async function signRotateSessionSigner(system, subscriber, { uuid, newSessionSigner, nonce }) {
 	const domain = await getDomain(system);
 	const types = {
-		rotateSessionSigner: [
+		RotateSessionSigner: [
 			{ name: "uuid", type: "bytes16" },
 			{ name: "newSessionSigner", type: "address" },
 			{ name: "nonce", type: "uint256" },
@@ -166,7 +166,7 @@ async function signProcessPayment(system, ownerSigner, {
 }) {
 	const domain = await getDomain(system);
 	const types = {
-		processPayment: [
+		ProcessPayment: [
 			{ name: "merchant", type: "address" },
 			{ name: "uuid", type: "bytes16" },
 			{ name: "value", type: "uint256" },
@@ -191,7 +191,7 @@ async function signProcessPayment(system, ownerSigner, {
 async function signCancelSubscription(system, signer, uuid) {
 	const domain = await getDomain(system);
 	const types = {
-		cancelSubscription: [{ name: "uuid", type: "bytes16" }],
+		CancelSubscription: [{ name: "uuid", type: "bytes16" }],
 	};
 	const message = { uuid };
 	const sig = await signer.signTypedData(domain, types, message);
@@ -203,7 +203,7 @@ async function signCancelSubscription(system, signer, uuid) {
 async function signUpdateMaxAmountPerCycle(system, signer, { uuid, newMaxAmountPerCycle, nonce }) {
 	const domain = await getDomain(system);
 	const types = {
-		updateMaxAmountPerCycle: [
+		UpdateMaxAmountPerCycle: [
 			{ name: "uuid", type: "bytes16" },
 			{ name: "newMaxAmountPerCycle", type: "uint256" },
 			{ name: "nonce", type: "uint256" },
@@ -217,7 +217,7 @@ async function signUpdateMaxAmountPerCycle(system, signer, { uuid, newMaxAmountP
 async function signUpdateOwner(system, signer, { newOwner, nonce }) {
 	const domain = await getDomain(system);
 	const types = {
-		updateOwner: [
+		UpdateOwner: [
 			{ name: "newOwner", type: "address" },
 			{ name: "nonce", type: "uint256" },
 		],
@@ -230,7 +230,7 @@ async function signUpdateOwner(system, signer, { newOwner, nonce }) {
 async function signUpdateCosigner(system, signer, { newCosigner, nonce }) {
 	const domain = await getDomain(system);
 	const types = {
-		updateCosigner: [
+		UpdateCosigner: [
 			{ name: "newCosigner", type: "address" },
 			{ name: "nonce", type: "uint256" },
 		],

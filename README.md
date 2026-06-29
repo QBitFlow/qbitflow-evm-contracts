@@ -9,7 +9,13 @@
 
 🌐 **Website:** [qbitflow.app](https://qbitflow.app)
 
-> **New deployment (v2).** EVM contracts are immutable — there is no in-place upgrade path — so **v2 is deployed to a brand-new address**, separate from v1. The v2 address will be published here on launch. (v1 ran at [`0x843D775050522739c0b8F8c832549F81C2151E0C`](https://etherscan.io/address/0x843D775050522739c0b8F8c832549F81C2151E0C) and remains independent.) 
+> **New deployment (v2).** EVM contracts are immutable — there is no in-place upgrade path — so **v2 is deployed to a brand-new address**, separate from v1. The v2 addresses are 
+> - testnet: [`0x4d6050Ba4242812F25C75DFE4e8793ACb5a46D3A`]((https://etherscan.io/address/0x4d6050Ba4242812F25C75DFE4e8793ACb5a46D3A)). 
+> - mainnet: [`0x493D81F1D75b5EB27fEBAa3194597f60a82AbfC9`]((https://etherscan.io/address/0x493D81F1D75b5EB27fEBAa3194597f60a82AbfC9)). 
+
+> _v1 ran at and remains independent_
+> - testnet: [`0xb81f97c51f011728516ccB42Ea5e810Cf266B3bb`](https://sepolia.etherscan.io/address/0xb81f97c51f011728516ccB42Ea5e810Cf266B3bb) 
+> - mainnet: [`0x843D775050522739c0b8F8c832549F81C2151E0C`](https://etherscan.io/address/0x843D775050522739c0b8F8c832549F81C2151E0C)
 
 ## 📋 Overview
 

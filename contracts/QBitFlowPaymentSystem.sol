@@ -14,6 +14,7 @@ import { IERC3009 } from "./interfaces/IERC3009.sol";
 import { QBitFlowProxy } from "./proxy/QBitFlowProxy.sol";
 import { QBitFlowProxyFactory } from "./proxy/QBitFlowProxyFactory.sol";
 
+
 /// @dev v2 design summary:
 ///   - Per-subscription proxies (CREATE2 from uuid) — strict allowance isolation.
 ///   - Uniform Permit2 routing for all ERC20 transfers (any ERC20, ERC2612 or not).
@@ -32,9 +33,9 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 	// --- Fee policy ---
 	uint16 private constant FEE_DENOMINATOR = 10000;
-	// uint32 private constant MIN_FREQUENCY = 1 hours;           // drain-rate cap floor
-	uint32 private constant MIN_FREQUENCY = 60;           // drain-rate cap floor
-	uint16 private constant MIN_FEE_FOR_CONTRACT_BPS = 50;     // 0.5% min platform fee
+	uint32 private constant MIN_FREQUENCY = 1 hours;           // drain-rate cap floor
+	// uint32 private constant MIN_FREQUENCY = 60;           // drain-rate cap floor
+	uint16 private constant MIN_FEE_PLATFORM_BPS = 50;     // 0.5% min platform fee
 	uint16 public  constant MAX_FEE_PLATFORM_BPS = 1500;       // 15% max platform fee
 	uint16 public  constant MAX_FEE_ORGANIZATION_BPS = 5000;   // 50% max org fee
 	uint16 public  constant MAX_FEE_REFERRER_BPS = 5000;       // 50% of platform fee max
@@ -87,29 +88,29 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	// --- Typehashes ---
 
 	bytes32 private constant NATIVE_PAYMENT_TYPEHASH = keccak256(
-		"processPayment(address merchant,bytes16 uuid,uint256 value,uint256 deadline,uint16 platformFeeBps,address organization,uint16 organizationFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline)"
+		"ProcessPayment(address merchant,bytes16 uuid,uint256 value,uint256 deadline,uint16 platformFeeBps,address organization,uint16 organizationFeeBps,address referrer,uint16 referrerBps,uint256 referrerDeadline)"
 	);
 
 	// createSubscription: signed by the subscriber. Binds referrer + sessionSigner + mode
 	// AND the spending caps (maxAmountPerCycle) — v2 fix: v1 omitted the cap from the digest.
 	bytes32 private constant CREATE_SUBSCRIPTION_TYPEHASH = keccak256(
-		"createSubscription(address merchant,address tokenAddress,uint32 frequency,bytes16 uuid,address organization,address referrer,uint16 referrerBps,uint256 referrerDeadline,address sessionSigner,uint8 mode,uint256 maxAmountPerCycle)"
+		"CreateSubscription(address merchant,address tokenAddress,uint32 frequency,bytes16 uuid,address organization,address referrer,uint16 referrerBps,uint256 referrerDeadline,address sessionSigner,uint8 mode,uint256 maxAmountPerCycle)"
 	);
 
 	bytes32 private constant CANCEL_SUBSCRIPTION_TYPEHASH = keccak256(
-		"cancelSubscription(bytes16 uuid)"
+		"CancelSubscription(bytes16 uuid)"
 	);
 
 	bytes32 private constant UPDATE_MAX_AMOUNT_TYPEHASH = keccak256(
-		"updateMaxAmountPerCycle(bytes16 uuid,uint256 newMaxAmountPerCycle,uint256 nonce)"
+		"UpdateMaxAmountPerCycle(bytes16 uuid,uint256 newMaxAmountPerCycle,uint256 nonce)"
 	);
 
 	bytes32 private constant UPDATE_OWNER_TYPEHASH = keccak256(
-		"updateOwner(address newOwner,uint256 nonce)"
+		"UpdateOwner(address newOwner,uint256 nonce)"
 	);
 
 	bytes32 private constant UPDATE_COSIGNER_TYPEHASH = keccak256(
-		"updateCosigner(address newCosigner,uint256 nonce)"
+		"UpdateCosigner(address newCosigner,uint256 nonce)"
 	);
 
 	bytes32 private constant BATCH_ATTESTATION_TYPEHASH = keccak256(
@@ -117,7 +118,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	);
 
 	bytes32 private constant ROTATE_SESSION_SIGNER_TYPEHASH = keccak256(
-		"rotateSessionSigner(bytes16 uuid,address newSessionSigner,uint256 nonce)"
+		"RotateSessionSigner(bytes16 uuid,address newSessionSigner,uint256 nonce)"
 	);
 
 	// x402 one-shot payment receipt — bound to the Permit2 PermitTransferFrom sig via
@@ -304,7 +305,7 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 		if (organizationFee.feeBps > MAX_FEE_ORGANIZATION_BPS) revert OrganizationFeePercentageTooHigh();
 		if (referrerFee.feeBps > MAX_FEE_REFERRER_BPS) revert ReferrerFeePercentageTooHigh();
 
-		if (platformFeeBps < MIN_FEE_FOR_CONTRACT_BPS) platformFeeBps = MIN_FEE_FOR_CONTRACT_BPS;
+		if (platformFeeBps < MIN_FEE_PLATFORM_BPS) platformFeeBps = MIN_FEE_PLATFORM_BPS;
 
 		uint256 grossPlatformFee = (amount * platformFeeBps) / FEE_DENOMINATOR;
 

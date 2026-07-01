@@ -1,23 +1,35 @@
 require("@nomicfoundation/hardhat-toolbox");
 require("dotenv").config({path: process.env.DOTENV_PATH || ".env"});
+require("hardhat-contract-sizer");
 
 module.exports = {
 	solidity: {
-		version: "0.8.28",
+		version: "0.8.35",
 		settings: {
 			optimizer: {
 				enabled: true,
-				// runs: 100,
+				runs: 200,
 			},
 			viaIR: true,
+			evmVersion: "cancun",
 		},
+		contractSizer: {
+			alphaSort: true,
+			disambiguatePaths: false,
+			runOnCompile: true,      // auto-print sizes after every compile
+			strict: true,            // fail build if > 24,576 bytes
+			only: [],                // e.g. [":ERC20$"] to filter
+      },
 	},
 	networks: {
 		hardhat: {
 			chainId: 1337,
 			mining: {
-				auto: false, // disable automine
-				interval: 1000, // mine every 1000 ms (1s)
+				// Tests require immediate receipts (chai-matchers `.to.emit` and
+				// `.revertedWithCustomError` race the receipt fetch on interval mining
+				// and fail with "receipt should not be null"). For local-node debugging
+				// use the `localhost` network entry below, which keeps interval mining.
+				auto: true,
 			},
 		},
 		sepolia: {
@@ -42,9 +54,9 @@ module.exports = {
 			},
 		},
 	},
-	// etherscan: {
-	// 	apiKey: process.env.ETHEREUM_ETHERSCAN_API_KEY, // optional for verification
-	// },
+	etherscan: {
+		apiKey: process.env.ETHEREUM_ETHERSCAN_API_KEY, // optional for verification
+	},
 	paths: {
 		sources: "./contracts",
 		tests: "./test",

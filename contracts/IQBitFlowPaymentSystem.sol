@@ -1,507 +1,587 @@
 // SPDX-License-Identifier: MPL 2.0
-pragma solidity ^0.8.28;
+pragma solidity ^0.8.35;
+
+import { IPermit2 } from "./interfaces/IPermit2.sol";
 
 /**
- * @title IQBitFlowPaymentSystem
- * @dev Interface for the QBitFlowPaymentSystem contract that handles payments and subscriptions
+ * @title IQBitFlowPaymentSystem (v2)
+ * @notice Interface for the QBitFlow EVM v2 payment / subscription contract.
+ *         v2 retains all v1 product surface (one-time payments in ETH + ERC20,
+ *         all three SettleModes, session-signer rotation, fee splits,
+ *         owner/cosigner two-key rotation) and lifts the architecture to:
+ *           - per-subscription proxies (CREATE2 from uuid) for strict allowance isolation
+ *           - uniform Permit2 routing for all ERC20 transfers (any ERC20, ERC2612 or not)
+ *           - `maxAmountPerCycle` committed to the user-signed digest (closes v1 trust gap)
+ *           - per-cycle accounting via `currentCycleUsed` (replaces `currentPaymentAmount`)
+ *           - `tx.gasprice` for the gas refund (replaces operator-supplied gasPrice)
+ *           - per-sub allowance extension via `extendAllowance` (replaces `increaseAllowance`)
+ *           - both increase + decrease for `updateMaxAmountPerCycle` (was increase-only)
  * @author QBitFlow Team
  */
 interface IQBitFlowPaymentSystem {
 
+	/// @dev Mode of settlement, bound to a subscription at creation. Immutable.
+	///      MerchantX402 is merchant-attested PAYG: same batch machinery as X402, but the
+	///      merkle leaves are merchant-signed usage reports (the `sessionSigner` is the
+	///      merchant's key). Rotation of that key is merchant-authorized.
+	enum SettleMode { Regular, X402, MerchantX402 }
+
 	//////////////////// Errors \\\\\\\\\\\\\\\\\\\\
 
-
-	/**
-	 * @dev Error thrown when an invalid signature is provided
-	 */
+	/// @dev User-signed EIP-712 signature failed verification.
 	error InvalidSignature();
 
-    /**
-     * @dev Error thrown when an invalid address is provided
-     */
-    error InvalidAddress();
-    
-    /**
-     * @dev Error thrown when a zero amount is provided
-     */
-    error ZeroAmount();
-    
-    /**
-     * @dev Error thrown when an invalid fee percentage is provided
-     */
-    error InvalidFeePercentage();
-    
-    /**
-     * @dev Error thrown when a transfer fails
-     */
-    error TransferFailed(string reason);
-    
-    /**
-     * @dev Error thrown when a subscription is not active
-     */
-    error SubscriptionNotActive();
+	/// @dev `data.from` (or another address argument) is zero or otherwise invalid.
+	error InvalidAddress();
 
-	/**
-	 * @dev Error thrown when a subscription already exists
-	 */
+	/// @dev Amount is zero where a positive value is required.
+	error ZeroAmount();
+
+	/// @dev Platform / org / referrer fee BPS exceeds its respective cap.
+	error InvalidFeePercentage();
+
+	/// @dev Token transfer failed mid-flow. `reason` carries a short context tag.
+	error TransferFailed(string reason);
+
+	/// @dev Subscription is not in the `active` state (cancelled, never existed, or stopped+final-billed).
+	error SubscriptionNotActive();
+
+	/// @dev A sub already exists for this uuid (no overwrites).
 	error SubscriptionAlreadyExists();
-    
-    /**
-     * @dev Error thrown when a payment is not due yet
-     */
-    error PaymentNotDueYet();
-    
-    /**
-     * @dev Error thrown when an invalid subscription frequency is provided
-     */
-    error InvalidFrequency();
 
-	/**
-	 * @dev Error thrown when a token transfer has insufficient allowance
-	 */
+	/// @dev `block.timestamp < subscription.nextPaymentDue` — period not yet open for settlement.
+	error PaymentNotDueYet();
+
+	/// @dev `frequency < MIN_FREQUENCY`. Drain-rate cap floor.
+	error InvalidFrequency();
+
+	/// @dev Permit2 / proxy allowance is insufficient for the attempted pull.
 	error InsufficientAllowance();
 
-	/**
-	 * @dev Error thrown when the maximum amount for a pay-as-you-go subscription is exceeded
-	 */
-	error MaxAmountExceeded();
+	/// @dev Permit2 allowance extension attempt with a new amount that's less than the current allowance (must top up, not reduce).
+	error AllowanceTooLow();
 
+	/// @dev Charge would push `currentCycleUsed` past `maxAmountPerCycle`.
+	error MaxAmountPerCycleExceeded();
+
+	/// @dev Caller's `from` field doesn't match the subscription's signer.
 	error InvalidSigner();
 
+	/// @dev Replay protection: provided nonce doesn't match the current expected nonce.
+	error InvalidNonce();
 
+	/// @dev User-signed signature expired based on its `deadline` field.
+	error Expired();
 
+	/// @dev Cancelling a sub whose next payment is overdue is rejected; either pay
+	///      the period or call `forceCancelSubscription`.
+	error CannotCancelOverdue();
 
-	
+	/// @dev Two of (platform owner, organization, referrer) share the same address —
+	///      prevents the operator from disguising a higher composite fee as separate fees
+	///      routed to the same wallet.
+	error DuplicateFeeRecipient();
+
+	/// @dev Referrer fee BPS exceeds `MAX_FEE_REFERRER_BPS`.
+	error ReferrerFeePercentageTooHigh();
+
+	/// @dev Organization fee BPS exceeds `MAX_FEE_ORGANIZATION_BPS`.
+	error OrganizationFeePercentageTooHigh();
+
+	/// @dev Referrer deadline is already in the past at create time.
+	error InvalidReferrerDeadline();
+
+	/// @dev Settlement function called on a sub with a different `mode`.
+	error WrongSettleMode();
+
+	/// @dev x402 / MerchantX402: `firstNonce < nextNonce` (rewind) or `lastNonce < firstNonce` (degenerate).
+	error InvalidNonceRange();
+
+	/// @dev Receipt / report expiry has passed.
+	error PayloadExpired();
+
+	/// @dev Atomic-settle batch attestation doesn't recover to the expected authority
+	///      (subscriber for X402, merchant for MerchantX402).
+	error UserAttestationInvalid();
+
+	/// @dev Caller-asserted total doesn't match the receipt-set.
+	error AmountMismatch();
+
+	/// @dev Gas refund params are invalid (`tokenPriceInWei == 0`, or `gasUsed == 0`).
+	error InvalidGasRefundParams();
+
+	/// @dev `gasUsed * tx.gasprice > MAX_GAS_REFUND_WEI` — the immutable hard ceiling fired.
+	error GasRefundExceedsCap();
+
+	/// @dev x402: the operator-supplied `gasAmount` exceeds the actual gas cost × the safety
+	///      factor — guard against inflating the gas slice to swallow the merchant's payout.
+	error GasClaimExceedsActual();
+
+	/// @dev `updateMaxAmountPerCycle`: increase exceeds `currentMax * MAX_INCREASE_FACTOR_BPS / 10000`.
+	error MaxIncreaseExceeded();
+
+	/// @dev `updateMaxAmountPerCycle`: decrease below `currentCycleUsed` would break this tx's refund.
+	error MaxBelowCurrentCycle();
+
+	/// @dev `updateMaxAmountPerCycle`: no-op (new value equals current).
+	error NoChange();
+
+	/// @dev Caller-supplied proxy doesn't match the CREATE2 prediction for the supplied uuid.
+	error InvalidProxy();
+
+	/// @dev Gas refund in tokens exceeds `type(uint160).max` (Permit2 allowance cap).
+	error Overflow();
+
 	//////////////////// Fee management \\\\\\\\\\\\\\\\\\\\
 
-    /**
-     * @dev Calculate fee amount based on the transaction amount
-     * @param amount The amount to calculate fee for
-	 * @param feeBps The fee percentage in basis points (bps) (100 bps = 1%)
-	 * @param organizationFee The organization fee details
-     * @return (uint256, uint256) The calculated owner fee and organization fee amounts
-     */
-    function calculateFee(uint256 amount, uint16 feeBps, OrganizationFee calldata organizationFee) external pure returns (uint256, uint256);
-
-
-	struct OrganizationFee {
-		address organization; // Address of the organization to receive the fee
-		uint16 feeBps;        // Organization fee percentage in basis points (bps) (100 bps = 1%)
+	struct Fee {
+		uint16 platformFeeBps;
+		OrganizationFee organizationFee;
+		ReferrerFee referrerFee;
 	}
 
+	/// @dev Organization fee — paid to a fixed organization address per settle.
+	struct OrganizationFee {
+		address payable organization;
+		uint16 feeBps;
+	}
 
+	/// @dev Referrer fee. Referrer earns a cut of the PLATFORM fee (not the
+	///      transaction amount): `referrerCut = platformFee * feeBps / 10000`.
+	///      The `deadline` gates payout for subscriptions; ignored for one-time payments.
+	struct ReferrerFee {
+		address payable referrer;
+		uint16 feeBps;
+		uint256 deadline;
+	}
+
+	/// @notice Calculate the three fee components (platform, organization, referrer).
+	function calculateFee(
+		uint256 amount,
+		Fee calldata fees
+	) external view returns (Amounts memory amounts);
+
+	//////////////////// Common types \\\\\\\\\\\\\\\\\\\\
+
+	/// @dev Compact ECDSA signature. Used for both user-signed digests and
+	///      EIP-1271 contract signature verification entry points (the contract
+	///      packs (v, r, s) → bytes when calling SignatureChecker).
+	struct Signature {
+		uint8 v;
+		bytes32 r;
+		bytes32 s;
+	}
+
+	/// @dev Common settlement-data tuple: identifies the payment / settle attempt.
+	struct Data {
+		bytes16 uuid;
+		address from;
+		address payable to;
+		address tokenAddress;
+		uint256 amount;
+	}
+
+	/// @dev Permit2 PermitSingle + the user's signature (against Permit2's EIP-712 domain).
+	///      Used to grant a per-sub proxy authority to pull tokens via Permit2.transferFrom.
+	struct Permit2Data {
+		IPermit2.PermitSingle permit;
+		bytes signature;
+	}
+
+	/// @dev Permit2 SignatureTransfer (one-shot) PermitTransferFrom + the user's witness-bound
+	///      signature. Used by `processTokenPayment`: the witness commits the merchant, amount,
+	///      fee split, gas slice and uuid into the user's signature, so the operator cannot vary
+	///      them post-signature.
+	struct Permit2WitnessData {
+		IPermit2.PermitTransferFrom permit;
+		bytes signature;
+	}
+
+	/// @dev EIP-3009 `TransferWithAuthorization` parameters for the x402 "exact" scheme.
+	///      The payer signs a STANDARD EIP-3009 authorization (any x402 client can produce it,
+	///      no QBitFlow SDK) transferring `value` to the QBitFlow contract; `value` and the
+	///      destination are bound by the token's own signature check. Replay is enforced by the
+	///      token's per-payer `nonce` authorization-state map.
+	struct Eip3009Auth {
+		uint256 validAfter;
+		uint256 validBefore;
+		bytes32 nonce;        // random 32-byte payment id (the x402 payment nonce)
+		bytes signature;      // EIP-3009 TransferWithAuthorization signature
+	}
+
+	struct Amounts {
+		uint256 platformFeeAmount;
+		uint256 orgFeeAmount;
+		uint256 referralFeeAmount;
+		uint256 merchantAmount;
+	}
 
 	//////////////////// One-time payment \\\\\\\\\\\\\\\\\\\\
 
-	/**
-     * @dev Emitted when a payment is processed
-	 * @param uuid Unique identifier for the payment
-     */
-    event PaymentProcessed(
+	/// @dev Emitted when a one-time payment is processed (native or token).
+	event PaymentProcessed(
 		bytes16 uuid,
 		address indexed from,
 		address indexed to,
-		uint256 amount
-    );
+		address indexed mint,        // ERC20 address; address(0) for native
+		Amounts amounts
+	);
 
-	/**
-     * @dev Emitted when a payment is processed
-	 * @param tokenAddress Address of the ERC20 token (address(0) for ETH)
-	 * @param uuid Unique identifier for the payment
-     */
-    event TokenPaymentProcessed(
-        address tokenAddress,
-		bytes16 uuid
-    );
+	/// @notice Process a one-time native ETH payment.
+	function processPayment(
+		address payable merchant,
+		bytes16 uuid,
+		Fee calldata fees,
+		uint256 deadline,
+		Signature calldata ownerSignature
+	) external payable;
 
-    /**
-     * @dev Process a one-time payment in ETH
-     * @param merchant Address of the merchant to receive payment
-	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
-     */
-    function processPayment(address payable merchant, uint16 feeBps, bytes16 uuid, OrganizationFee calldata organizationFee) external payable;
-
-    /**
-     * @dev Process a one-time payment in ERC20 tokens
-     * @param data Payment data containing details of the payment
-	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
-	 * @param organizationFee Organization fee details
-	 * @param permitParams Permit parameters for token allowance
-	 * @param permitSupported Whether the token supports permit (EIP-2612)
-	 * @param gasRefund Gas refund parameters for the transaction
-	 * @dev Throws if amount is zero, feeBps is invalid, or addresses are invalid
-	 * @dev Uses IERC20Permit to set allowance for the payment
-	 * @dev Emits PaymentProcessed event
-     */
-    function processTokenPayment(
+	/// @notice Process a one-time ERC20 payment via Permit2 SignatureTransfer + witness (trustless).
+	/// @dev The user signs ONE Permit2 message whose witness binds the merchant (`data.to`), the
+	///      exact `data.amount` (= service + `gasAmount`), the fee split, the gas slice and the uuid,
+	///      so a compromised operator cannot redirect/re-fee/resize the payment. Gas is folded into
+	///      the signed amount; the contract carves out `gasAmount` and splits the remainder. The SDK
+	///      MUST build the witness with the contract's `TOKEN_PAYMENT_WITNESS` type string.
+	function processTokenPayment(
 		Data calldata data,
-		uint16 feeBps,
-		OrganizationFee calldata organizationFee,
-		PermitParams calldata permitParams,
-		bool permitSupported,
-		GasRefund calldata gasRefund
-    ) external;
+		Fee calldata fees,
+		uint256 gasAmount,
+		Permit2WitnessData calldata permitData,
+		uint256 tokenPriceInWei
+	) external;
 
+	/// @dev Emitted when an x402 one-shot payment settles. `gasAmount` is the operator's gas
+	///      slice (carved out of `data.amount` before the fee split). `requestHash` is the
+	///      operator-supplied x402 HTTP-request commitment (events-only, for off-chain
+	///      X-PAYMENT correlation; not user-signed under the standard EIP-3009 scheme).
+	event X402PaymentProcessed(
+		bytes16 uuid,
+		address indexed from,
+		address indexed to,
+		address indexed mint,
+		Amounts amounts,
+		uint256 gasAmount,
+		bytes32 requestHash
+	);
 
+	/// @notice Process a one-shot x402 payment (exact-amount, EIP-3009 scheme). The payer signs
+	///         a STANDARD EIP-3009 `TransferWithAuthorization` (USDC/EURC; any x402 client, no
+	///         QBitFlow SDK) sending `data.amount` to THIS contract. The backend quotes
+	///         `data.amount = serviceAmount + gasAmount`; the contract carves out `gasAmount`
+	///         (paid to the operator), splits the remainder (`splitBase = amount - gasAmount`)
+	///         into platform/org/referrer fees + merchant payout, and reverts if `gasAmount`
+	///         exceeds the actual gas cost × a safety factor (anti-inflation guard).
+	/// @dev Replay is enforced by the token's EIP-3009 nonce map. `transferWithAuthorization`
+	///      is submittable by anyone; if the auth is front-run straight to the token, this call
+	///      reverts (nonce used) and the stranded funds are recoverable via `rescueX402`.
+	function processX402PaymentExact(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount,
+		Eip3009Auth calldata auth,
+		bytes32 requestHash,
+		uint256 tokenPriceInWei
+	) external;
 
-	
+	/// @notice Owner-only recovery for an x402 payment whose EIP-3009 authorization was
+	///         submitted directly to the token (front-run), landing `data.amount` in this
+	///         contract without running the split. Distributes funds the contract already
+	///         holds, using the same split math as `processX402PaymentExact` (no token pull).
+	function rescueX402(
+		Data calldata data,
+		Fee calldata fees,
+		uint256 gasAmount,
+		bytes32 requestHash
+	) external;
+
 	//////////////////// Subscription \\\\\\\\\\\\\\\\\\\\
 
-	/**
-     * @dev Struct representing a subscription
-	 * @notice This struct contains all necessary details for a subscription, including the merchant, subscriber,
-	 *         token address, amount, frequency, next payment due date, and whether the subscription is active.
-	 * @notice The `merchant` is the address of the entity providing the service, while the `subscriber` is the user who pays for the subscription.
-	 * @notice The `tokenAddress` is the address of the ERC20 token used for payments, or address(0) if payments are made in ETH.
-	 * @notice The `nextPaymentDue` is the timestamp when the next payment is due, and the `active` field indicates whether the subscription is currently active.
-	 * @notice This struct is used to create, manage, and process subscriptions within the QBitFlow payment system.
-	 * @notice It is designed to be flexible enough to handle various types of subscriptions, including recurring payments and pay-as-you-go models.
-     */
-    struct Subscription {
-        address signer;       // User paying for the subscription
-        uint256 nextPaymentDue;   // Timestamp when next payment is due
-        bool active;              // Whether subscription is active
-		Signature signature; // Signature of the subscription details
-		bool stopped; // Whether the subscription is stopped (for pay-as-you-go)
-		uint256 maxAmount; // Maximum amount allowed per period (to be able to handle price variations)
-		uint256 lastPaymentAmount; // Amount of the last payment made
-    }
+	/// @dev v2 minimal subscription state. Fields signed into the user's digest
+	///      (frequency, tokenAddress, sessionSigner, fees, mode) are NOT stored on
+	///      this struct — they're rebuilt and digest-verified on every call.
+	struct Subscription {
+		address signer;
+		bool active;
+		bool stopped;
+		SettleMode mode;
+		uint64 nextNonce;
+		uint256 nextPaymentDue;
+		uint256 maxAmountPerCycle;
+		uint256 currentCycleUsed;
 
-	/**
-     * @dev Emitted when a subscription is created
-	 * @param uuid Unique identifier for the subscription
-	 * @param nextPaymentDue Timestamp when the next payment is due
-	 * @param initialAllowance Amount of tokens allowed for the subscription
-     */
-    event SubscriptionCreated(
-		bytes16 uuid, 
-		uint256 nextPaymentDue,
-		uint256 initialAllowance
-    );
+		bytes32 digest;
+	}
 
+	/// @dev Off-chain x402 receipt leaf. Hashed as `keccak256(abi.encode(Receipt))`.
+	struct Receipt {
+		bytes16 uuid;
+		uint64 nonce;
+		uint64 expiry;
+		uint256 amount;
+		bytes32 requestHash;
+		address sessionSigner;
+	}
 
-	/**
-	 * @dev Emitted when a subscription payment is processed
-	 * @param uuid Unique identifier for the subscription
-	 * @param nextPaymentDue Timestamp when the next payment is due
-	 * @param remainingAllowance Amount of tokens remaining in the subscription allowance
-	 * @notice This event is emitted when a subscription payment is successfully processed
-	 * @notice It indicates that the payment has been deducted from the subscriber's allowance
-	 * @notice The `nextPaymentDue` field indicates when the next payment is due for the subscription
-	 * @notice The `remainingAllowance` field indicates how much of the subscriber's allowance is left after the payment
-	 * @notice This event can be used to track subscription payments
-	 * @notice and to notify the subscriber and merchant about the payment status
-	 */
-	event SubscriptionPaymentProcessed(
-		bytes16 uuid,
-		uint256 nextPaymentDue,
-		uint256 remainingAllowance
-	);
+	/// @dev Args for the optional atomic-settle inside the rotation functions.
+	///      Only used when `doAtomicSettle == true`; ignored otherwise.
+	struct RotateSettleArgs {
+		uint256 amount;
+		uint64 firstNonce;
+		uint64 lastNonce;
+		bytes32 merkleRoot;
+		bytes attestation;           // REQUIRED in this branch (period guard bypass); signed by
+		                             // the subscriber for X402, the merchant for MerchantX402
+	}
 
-	/**
-	 * @dev Emitted when a subscription is cancelled
-	 * @param uuid Unique identifier for the subscription
-	 * @notice This event is emitted when a subscription is cancelled by the subscriber or by the backend
-	 * @notice It indicates that no further payments will be processed for this subscription
-	 * @notice The `uuid` field is a unique identifier for the subscription
-	 */
-	event SubscriptionCancelled(
-		bytes16 uuid
-	);
+	/// @dev Unified sub-creation input. Same struct for all three SettleModes.
+	///      Fields signed in the user digest: `data.to`, `data.tokenAddress`,
+	///      `frequency`, `data.uuid`, `organizationFee.organization`,
+	///      `referrerFee.referrer`, `referrerFee.feeBps`, `referrerFee.deadline`,
+	///      `sessionSigner`, `mode`, `maxAmountPerCycle`.
+	struct SubTerms {
+		Data data;                          // uuid, from, to, tokenAddress, initial amount
+		uint256 maxAmountPerCycle;
+		uint32 frequency;
+		SettleMode mode;
+		address sessionSigner;              // 0x0 for Regular; required for X402 / MerchantX402
+		                                    // (the merchant's signing key for MerchantX402)
+		Permit2Data permit2Data;            // grants the per-sub proxy a Permit2 allowance
+		Fee fees;
+		Signature userSig;                  // QBitFlow EIP-712 sig over the rest
+	}
 
-	/**
-	 * @dev Emitted when a subscription is stopped (for pay-as-you-go subscriptions)
-	 * @param uuid Unique identifier for the subscription
-	 * @notice This event is emitted when a pay-as-you-go subscription is stopped by the subscriber or by the backend
-	 * @notice It indicates that the last billing will be made, and then the subscription will be set to inactive
-	 * @notice The `uuid` field is a unique identifier for the subscription
-	 */
-	event SubscriptionStopped(
-		bytes16 uuid
-	);
-
-
-	/**
-	 * @dev Emitted when the maximum amount per period for a subscription (or pay-as-you-go subscription) is updated
-	 * @param uuid Unique identifier for the subscription
-	 * @param newMaxAmount New maximum amount allowed per period
-	 * @notice This event is emitted when the maximum amount per period for a subscription or pay-as-you-go subscription is updated
-	 * @notice It indicates that the subscriber has changed the maximum amount that can be spent on their behalf for future payments
-	 */
-	event MaxAmountUpdated(
-		bytes16 uuid,
-		uint256 newMaxAmount
-	);
-
-    /**
-     * @dev Create a new subscription
-     * @param data Subscription data containing details of the subscription
-	 * @param maxAmount Maximum amount allowed per period (to handle price variations)
-     * @param frequency Billing frequency in seconds
-	 * @param permitParams Permit parameters for token allowance
-	 * @param permitSupported Whether the token supports permit (EIP-2612)
-	 * @param organizationFee Organization fee details
-	 * @param signature Signature of the subscription details
-	 * @param gasRefundData Gas refund parameters for the transaction
-	 * @dev Throws if amount is zero, frequency is less than minimum, or addresses are invalid
-	 * @dev Uses IERC20Permit to set allowance for the subscription
-	 * @dev Emits SubscriptionCreated event
-     */
-    function createSubscription(
-		Data calldata data,
-		uint256 maxAmount,
-        uint32 frequency,
-		PermitParams calldata permitParams,
-		bool permitSupported,
-		address organizationFee,
-		Signature calldata signature,
-		GasRefund calldata gasRefundData
-    ) external;
-
-	 /**
-     * @dev Execute a subscription payment
-	 * @dev Throws if the subscription is not active, payment is not due yet, or insufficient allowance
-	 * @dev Uses IERC20Permit to set allowance for the payment
-	 * @dev Emits SubscriptionPaymentProcessed event
-	 * @param data Subscription data containing details of the subscription
-	 * @param frequency Billing frequency in seconds
-	 * @param feeBps Fee percentage in basis points (bps) (100 bps = 1%)
-	 * @param organizationFee Organization fee details
-	 * @param gasRefundData Gas refund parameters for the transaction
-     */
-    function executeSubscription(
-		Data calldata data,
-		uint32 frequency,
-		uint16 feeBps,
-		OrganizationFee calldata organizationFee,
-		GasRefund calldata gasRefundData
-    ) external;
-
-
-	/**
-	 * @dev Cancel a subscription and release any reserved streams
-	 * @param uuid Unique identifier for the subscription
-	 */
-	function cancelSubscription(bytes16 uuid, Signature memory signature) external;
-
-
-	/**	
-	 * @dev Force cancel a subscription (can only be called by the backend, and it must be signed by the owner of the contract)
-	 * @dev This function allows the backend to forcefully cancel a subscription in case of disputes or issues.
-	 * @dev It can be used to cancel a regular or pay-as-you-go subscription.
-	 * @param uuid Unique identifier for the subscription
-	 */
-	function forceCancelSubscription(bytes16 uuid) external;
-
-	/**
-     * @dev Get subscription (or pay-as-you-go subscription) details
-     * @param uuid Unique identifier for the subscription
-     * @return Subscription details
-     */
-    function getSubscription(bytes16 uuid) external view returns (Subscription memory);
-
-
-	/**
-	 * @dev Set a new maximum amount per period for a subscription (or pay-as-you-go subscription)
-	 * @param uuid Unique identifier for the subscription
-	 * @param from Address of the user who owns the subscription
-	 * @param tokenAddress Address of the ERC20 token (address(0) for ETH)
-	 * @param newMaxAmount New maximum amount allowed per period
-	 * @param signature Signature of the request
-	 * @param gasRefundData Gas refund parameters for the transaction
-	 */
-	function updateMaxAmount(bytes16 uuid, address from, address tokenAddress, uint256 newMaxAmount, Signature memory signature, GasRefund calldata gasRefundData) external;
-    
-
-
-	
-	//////////////////// Pay-as-you-go subscription \\\\\\\\\\\\\\\\\\\\
-
-	/**
-	* @dev Create a new pay-as-you-go subscription
-	* @param data Subscription data containing details of the subscription
-	* @param maxAmount Maximum amount allowed per period (to handle price variations)
-	* @param frequency Duration of each spending period in seconds
-	* @param permitParams Permit parameters for token allowance
-	* @param permitSupported Whether the token supports permit (EIP-2612)
-	* @param organizationFee Organization fee address
-	* @param signature Signature of the subscription details
-	* @param gasRefundData Gas refund parameters for the transaction
-	* @dev Uses IERC20Permit to set allowance for the subscription
-	* @dev Emits PayAsYouGoSubscriptionCreated event
-	*/
-	function createPayAsYouGoSubscription(
-		Data calldata data,
-		uint256 maxAmount,
-		uint32 frequency,
-		PermitParams calldata permitParams,
-		bool permitSupported,
-		address organizationFee,
-		Signature calldata signature,
-		GasRefund calldata gasRefundData
-	) external;
-
-	/**
-	* @dev Execute a pay-as-you-go payment
-	* @dev Throws if the subscription is not active, spending limit is exceeded, or insufficient allowance
-	* @dev Uses IERC20Permit to set allowance for the payment
-	* @dev Emits PayAsYouGoPaymentProcessed event
-	* @param data Subscription data containing details of the subscription
-	* @param frequency Duration of each spending period in seconds
-	* @param feeBps Fee percentage in basis points
-	* @param organizationFee Organization fee details
-	* @param gasRefundData Gas refund parameters for the transaction
-	*/
-	function executePayAsYouGoPayment(
-		Data calldata data,
-		uint32 frequency,
-		uint16 feeBps,
-		OrganizationFee calldata organizationFee,
-		GasRefund calldata gasRefundData
-	) external;
-
-
-	/**
-	 * @dev Cancel a pay-as-you-go subscription, setting it as stopped. The last billing will be made, and then the subscription will be cancelled.
-	 * @param uuid Unique identifier for the subscription
-	 * @param signature Signature of the cancellation request
-	 */
-	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature memory signature) external;
-
-	
-	//////////////////// Allowance management \\\\\\\\\\\\\\\\\\\\
-
-
-	/**
-	 * @dev Emitted when the allowance for a subscription (or pay-as-you-go subscription) is increased
-	 * @param newAllowance The new allowance set for the subscription
-	 * @param uuid Unique identifier for the subscription
-	 * @notice This event is emitted when a subscriber increases their allowance for a subscription or pay-as-you-go subscription
-	 * @notice It indicates that the subscriber has allowed more funds to be spent on their behalf for future payments
-	 */
-	event AllowanceIncreased(
-		uint256 newAllowance,
-		bytes16 uuid
-	);
-
-	/**
-	* @dev Increase the allowance for a subscription (or pay-as-you-go subscription)
-	* @dev Throws if the subscription does not exist or is not active
-	* @dev Uses IERC20Permit to set allowance for the subscription
-	* @param uuid Unique identifier for the subscription
-	* @param tokenAddress Address of the ERC20 token (address(0) for ETH)
-	* @param signer Address of the user who is increasing the allowance
-	* @param permitParams Permit parameters for token allowance
-	* @param gasRefundData Gas refund parameters for the transaction
-	* @notice This function allows the subscriber to increase the allowance for a subscription or pay-as-you-go subscription
-	*         without needing to cancel and recreate the subscription.
-	 */
-	function increaseAllowance(
-		bytes16 uuid,
-		address tokenAddress,
-		address signer,
-		PermitParams calldata permitParams,
-		GasRefund calldata gasRefundData
-	) external;
-
-
-
-	//////////////////// Proxy \\\\\\\\\\\\\\\\\\\\
-
-	event ProxyCreated(
+	/// @dev Emitted when a per-sub proxy is deployed via CREATE2 on first sub creation
+	///      (or first one-time-payment with that uuid). Useful for off-chain indexers.
+	event ProxyDeployed(
+		bytes16 indexed uuid,
 		address proxy
 	);
 
-	/**
-	 * @dev Create a new proxy for a user-token pair
-	 * @notice This function is used to create a new proxy for a user-token pair
-	 *         to ensure that each user-token pair has a unique proxy.
-	 * @return The address of the newly created proxy
-	 */
-	function createNewProxy() external returns (address);
+	/// @dev Emitted when a subscription is created. Canonical schema — parity with
+	///      Solana's `SubscriptionCreated`.
+	event SubscriptionCreated(
+		bytes16 uuid,
+		address indexed subscriber,
+		address indexed merchant,
+		address indexed mint,
+		uint256 nextPaymentDue,
+		uint256 initialAllowance,
+		uint32 frequency,
+		address organization,
+		address referral,
+		uint16 referralFeeBps,
+		uint256 referralDeadline,
+		SettleMode mode,
+		address sessionSigner
+	);
 
-	/**
-	 * @dev Get the available proxy spender for a user and token
-	 * @param user The address of the user
-	 * @param token The address of the token
-	 * @return The address of the available proxy spender
-	 */
-	function getAvailableProxySpender(address user, address token) external returns (address);
+	/// @dev Emitted when a Regular-mode subscription payment is processed.
+	event SubscriptionPaymentProcessed(
+		bytes16 uuid,
+		address indexed subscriber,
+		address indexed mint,
+		uint256 nextPaymentDue,
+		Amounts amounts,
+		uint256 remainingAllowance
+	);
 
+	/// @dev Emitted when an x402 batch is settled. The merkle root is the
+	///      receipt-set commitment (events-only; no on-chain root storage).
+	event X402BatchSettled(
+		bytes16 indexed uuid,
+		address indexed subscriber,
+		address indexed mint,
+		bytes32 merkleRoot,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		uint256 nextPaymentDue,
+		Amounts amounts,
+		uint256 remainingAllowance
+	);
 
-	/**
-	 * @dev Get the current proxy spender for a user and token
-	 * @param user The address of the user
-	 * @param uuid The unique identifier for the subscription
-	 * @return The address of the current proxy spender
-	 */
-	function getSpender(address user, bytes16 uuid) external view returns (address);
+	/// @dev Emitted when a MerchantX402 batch is settled. Same shape as X402BatchSettled;
+	///      distinct event so off-chain indexers can tell merchant-attested settlements apart.
+	///      The merkle root commits to the merchant-signed usage-report set.
+	event MerchantX402BatchSettled(
+		bytes16 indexed uuid,
+		address indexed subscriber,
+		address indexed mint,
+		bytes32 merkleRoot,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		uint256 nextPaymentDue,
+		Amounts amounts,
+		uint256 remainingAllowance
+	);
 
+	/// @dev Emitted when the session signer is rotated (subscriber-authorized for X402,
+	///      merchant-authorized for MerchantX402).
+	event SessionSignerRotated(
+		bytes16 indexed uuid,
+		address oldSessionSigner,
+		address newSessionSigner,
+		bool settledInSameTx
+	);
+
+	/// @dev Emitted on user-initiated cancel (Regular + PAYG).
+	event SubscriptionCancelled(bytes16 uuid);
+
+	/// @dev Emitted on owner-forced cancel (distinct so off-chain monitoring can detect).
+	event SubscriptionForceCancelled(bytes16 uuid);
+
+	/// @dev Emitted when a PAYG sub is marked stopped (final-billing pending at next settle).
+	event SubscriptionStopped(bytes16 uuid);
+
+	/// @dev Emitted when `maxAmountPerCycle` is updated (increase or decrease).
+	event MaxAmountPerCycleUpdated(bytes16 uuid, uint256 newMaxAmountPerCycle);
+
+	/// @dev Emitted when the per-sub proxy's Permit2 allowance is extended.
+	event AllowanceExtended(bytes16 indexed uuid, uint160 newAmount, uint48 newExpiration);
+
+	/// @notice Create a new subscription. Unified entry for Regular / X402 / MerchantX402.
+	function createSubscription(SubTerms calldata terms, uint256 tokenPriceInWei) external;
+
+	/// @notice Execute a Regular-mode subscription payment.
+	function executeSubscription(
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Settle an x402 batch via merkle-root commitment.
+	function settleX402Batch(
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address sessionSigner,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Settle a MerchantX402 batch via merkle-root commitment over merchant-signed
+	///         usage reports. Same shape as settleX402Batch; the sub must be MerchantX402 mode.
+	function settleMerchantX402Batch(
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address sessionSigner,
+		uint64 firstNonce,
+		uint64 lastNonce,
+		bytes32 receiptsMerkleRoot,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Rotate the session signer (X402 mode — subscriber-authorized). Optionally
+	///         settles a final batch under the OLD signer in the same tx. The atomic settle
+	///         bypasses the period guard but does NOT roll the period (no nextPaymentDue
+	///         advance, cumulative cap), so it cannot mint extra per-cycle headroom.
+	function rotateSessionSigner(
+		bytes16 uuid,
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address oldSessionSigner,
+		address newSessionSigner,
+		uint256 nonce,
+		Signature calldata userSig,
+		RotateSettleArgs calldata settle,
+		bool doAtomicSettle,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Rotate the merchant's signing key (MerchantX402 mode — merchant-authorized).
+	///         Same shape and atomic-settle semantics as rotateSessionSigner, but the rotation
+	///         and the atomic-settle attestation are signed by the merchant (`data.to`).
+	function rotateMerchantSigner(
+		bytes16 uuid,
+		Data calldata data,
+		uint32 frequency,
+		Fee calldata fees,
+		address oldSessionSigner,
+		address newSessionSigner,
+		uint256 nonce,
+		Signature calldata merchantSig,
+		RotateSettleArgs calldata settle,
+		bool doAtomicSettle,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice User-signed cancel (Regular mode).
+	function cancelSubscription(bytes16 uuid, Signature calldata signature) external;
+
+	/// @notice User-signed cancel (X402 / MerchantX402 — marks stopped, final-bill at next settle).
+	function cancelPayAsYouGoSubscription(bytes16 uuid, Signature calldata signature) external;
+
+	/// @notice Owner-forced cancel without user signature (disputes / chargebacks).
+	function forceCancelSubscription(bytes16 uuid) external;
+
+	/// @notice Update the per-cycle cap. Allows increase up to 3× current (phishing guard)
+	///         and decrease floored at `currentCycleUsed` (so this tx's gas refund doesn't blow the cap).
+	/// @dev The cap is bound by the create-time digest (v2 fix). On update, the contract
+	///      MUST recompute the digest with the new cap and rewrite `subscription.digest`.
+	///      Caller passes the structural fields (frequency, fees, sessionSigner) so the
+	///      contract can verify-then-rewrite the digest atomically. The structural fields
+	///      themselves are validated against the OLD digest before the cap change applies.
+	function updateMaxAmountPerCycle(
+		Data calldata data,
+		uint32 frequency,
+		OrganizationFee calldata organizationFee,
+		ReferrerFee calldata referrerFee,
+		address sessionSigner,
+		uint256 newMaxAmountPerCycle,
+		uint256 nonce,
+		Signature calldata signature,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice Extend the per-sub proxy's Permit2 allowance. The new amount fully
+	///         REPLACES the current Permit2 allowance for `(user, token, proxy)` —
+	///         user signs the new total in the Permit2 PermitSingle (wallet shows the
+	///         per-sub amount; per-sub isolation preserved).
+	/// @dev No QBitFlow-domain user sig needed — the Permit2 sig itself authorizes,
+	///      and Permit2's nonce bitmap protects against replay.
+	function extendAllowance(
+		bytes16 uuid,
+		Permit2Data calldata permit2Data,
+		uint256 tokenPriceInWei
+	) external;
+
+	/// @notice View: full subscription state. Session signer is NOT included — track
+	///         it via event log (Created + Rotated).
+	function getSubscription(bytes16 uuid) external view returns (Subscription memory);
+
+	/// @notice View: next valid nonce for x402 batches / merchant reports.
+	function getNextNonce(bytes16 uuid) external view returns (uint64);
+
+	/// @notice View: compute the per-sub proxy address for `uuid`. Useful for
+	function getProxyAddress(bytes16 uuid) external view returns (address);
+
+	//////////////////// Admin \\\\\\\\\\\\\\\\\\\\
+
+	/// @dev Emitted on owner / cosigner rotation.
+	event OwnerUpdated(address newOwner);
+	event CosignerUpdated(address newCosigner);
+
+	/// @notice Rotate the owner. Requires the current cosigner's signature.
+	function updateOwner(address newOwner, uint256 nonce, Signature calldata cosignerSig) external;
+
+	/// @notice Rotate the cosigner. Requires the current cosigner's signature.
+	function updateCosigner(address newCosigner, uint256 nonce, Signature calldata cosignerSig) external;
+
+	/// @notice View: current nonce for a signer (used in updateMaxAmount, updateOwner,
+	///         updateCosigner, rotateSessionSigner).
+	function nonceOf(address signer) external view returns (uint256);
 
 	//////////////////// Gas Refund \\\\\\\\\\\\\\\\\\\\
 
+	/// @dev Emitted when a gas refund is successfully processed.
+	event GasRefundProcessed(bytes16 uuid, uint256 amount);
 
-	/**
-	 * @dev Event emitted when a gas refund fails
-	 * @param uuid Unique identifier for the transaction
-	 * @param signer The address of the signer for the transaction
-	 * @notice This event is emitted when a gas refund fails to be processed
-	 * @notice It indicates that the gas refund could not be completed for the specified transaction
-	 */
-	event GasRefundFailed(
-		bytes16 uuid,
-		address signer,
-		address tokenAddress,
-		uint256 amount
-	);
+	//////////////////// Identity views \\\\\\\\\\\\\\\\\\\\
 
-	struct GasRefund {
-		uint256 gasPrice; // Gas price at the time of the transaction
-		uint256 tokenPriceInWei; // Price of the token in wei
-	}
-
-	/**
-	 * @dev Withdraw funds collected by the contract. Transfers the specified amount of tokens to the owner (which pays the gas fees in ETH).
-	 * @param token The address of the ERC20 token (address(0) for ETH)
-	 * @param amount The amount of tokens to withdraw
-	 */
-	function withdrawFromContract(address token, uint256 amount) external;
-
-
-	//////////////////// Other \\\\\\\\\\\\\\\\\\\\
-
-	struct Signature {
-		uint8 v;          // Recovery byte of the signature
-		bytes32 r;       // First 32 bytes of the signature
-		bytes32 s;       // Second 32 bytes of the signature
-	}
-	
-	struct Data {
-		bytes16 uuid; // Unique identifier for the payment
-		address from; // Address of the user making the payment
-		address payable to; // Address of the merchant receiving the payment
-		address tokenAddress; // Address of the ERC20 token (address(0) for ETH)
-		uint256 amount; // Amount of the payment
-	}
-
-	/**
-     * @dev Struct representing parameters for permit-based token transfers
-	 * @notice This struct is used to allow off-chain approvals for ERC20 tokens
-	 * @notice It includes the amount of tokens to allow, deadline for the permit signature,
-	 *         and the signature components (v, r, s) for EIP-2612 permits.
-	 * @notice The `allowance` field specifies how many tokens the contract is allowed to transfer on behalf of the user.
-	 * @notice The `deadline` field is used to prevent replay attacks by ensuring the permit can only be used before a certain time.
-	 * @notice The `v`, `r`, and `s` fields are the components of the ECDSA signature that authorizes the transfer.
-	 * @notice This struct is typically used in conjunction with the IERC20Permit interface to allow users to approve token transfers without needing to send a transaction.
-	 * @notice This is particularly useful for subscription payments where the user can pre-approve a certain amount of tokens to be spent by the contract on their behalf.
-	 * @notice The `allowance` should be set to the maximum amount the contract can spend on behalf of the user for the subscription.
-	 * @notice The `deadline` should be set to a future timestamp to ensure the permit is valid when used.
-	 * @notice The `v`, `r`, and `s` fields are derived from the user's signature and are used to verify the authenticity of the permit.
-     */
-    struct PermitParams {
-		address spender; // Address that is allowed to spend the tokens
-		uint256 allowance;   // Amount of tokens to allow for transfer
-        uint256 deadline; // Deadline for permit signature
-        Signature signature; // Signature components for EIP-2612 permit
-    }
+	function ownerAddress() external view returns (address);
+	function cosignerAddress() external view returns (address);
 }

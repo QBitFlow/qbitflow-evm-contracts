@@ -93,6 +93,14 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 
 	// createSubscription: signed by the subscriber. Binds referrer + sessionSigner + mode
 	// AND the spending caps (maxAmountPerCycle) — v2 fix: v1 omitted the cap from the digest.
+	// The platform and organization fee bps are deliberately NOT bound: the operator passes them
+	// on every bill so QBitFlow (volume-based pricing) and the organization can change their rates
+	// during a subscription's life, in either direction, without every subscriber re-signing. This
+	// is an operator trust assumption, bounded on-chain: the rates are capped (MAX_FEE_PLATFORM_BPS,
+	// MAX_FEE_ORGANIZATION_BPS), every recipient is bound here (so a rate change can't pay a new
+	// party), and the subscriber never pays more than maxAmountPerCycle. Within those caps a
+	// compromised operator can shift part of each bill from the merchant to the fee recipients
+	// (SPEC §0.1, P-61).
 	bytes32 private constant CREATE_SUBSCRIPTION_TYPEHASH = keccak256(
 		"CreateSubscription(address merchant,address tokenAddress,uint32 frequency,bytes16 uuid,address organization,address referrer,uint16 referrerBps,uint256 referrerDeadline,address sessionSigner,uint8 mode,uint256 maxAmountPerCycle)"
 	);
@@ -379,7 +387,8 @@ contract QBitFlowPaymentSystem is IQBitFlowPaymentSystem, ReentrancyGuard, EIP71
 	///      (sessionSigner included) and reverts if it doesn't match the stored digest.
 	///      The digest is the canonical commitment for: merchant, token, frequency,
 	///      organization, referrer (addr/bps/deadline), sessionSigner, mode, AND
-	///      maxAmountPerCycle (v2 fix).
+	///      maxAmountPerCycle (v2 fix). Platform and organization fee bps are not part of it
+	///      (see CREATE_SUBSCRIPTION_TYPEHASH).
 	function _verifySubscriptionDigest(
 		Subscription storage subscription,
 		Data calldata data,

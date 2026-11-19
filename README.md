@@ -94,7 +94,7 @@ User signs ONE Permit2 SignatureTransfer + witness (binds merchant, amount, fees
 
 ### Subscription Creation (`Regular`)
 ```
-User signs EIP-712 CREATE_SUBSCRIPTION digest (binds caps, fees, mode, sessionSigner) + Permit2 PermitSingle
+User signs EIP-712 CREATE_SUBSCRIPTION digest (binds recipients, referral terms, cap, mode, sessionSigner) + Permit2 PermitSingle
         ↓ operator submits createSubscription
         ↓ verify digest ; deploy CREATE2 proxy for uuid (if absent) ; proxy.reserve(permit)
         ↓ store minimal Subscription (signer, mode, caps, digest)
@@ -235,6 +235,15 @@ All ERC20 movement goes through Permit2 rather than ERC-2612 `permit()`, so toke
 ### 3. Consent lives in a user-signed EIP-712 digest, re-verified every call
 The `Subscription` struct is intentionally **minimal** (`signer`, `active`, `stopped`, `mode`, `nextNonce`, `nextPaymentDue`, `maxAmountPerCycle`, `currentCycleUsed`, `digest`). Fields that bind consent — merchant, token, frequency, organization, referrer + terms, `sessionSigner`, `mode`, and `maxAmountPerCycle` — are **not stored**; they are rebuilt from caller arguments and checked against the stored `digest` on every settle/rotate. Drift on any field reverts. **v2 fix:** `maxAmountPerCycle` is now in the digest, so the operator can't silently vary the cap.
 
+**Fee rates are a bounded operator trust assumption.** The platform and organization fee bps are deliberately **not** in the digest: the operator passes them on every bill, so QBitFlow (whose pricing is volume-based) and organizations can change their rates over a subscription's life, in either direction, without every subscriber re-signing. What keeps this safe:
+- **Hard caps on-chain:** platform ≤ 15 % (`MAX_FEE_PLATFORM_BPS`), organization ≤ 50 % (`MAX_FEE_ORGANIZATION_BPS`). No rate can send a whole bill to QBitFlow or the organization.
+- **Fixed recipients:** merchant, organization and referrer are bound in the digest, and the platform fee always goes to `owner`, so changing a rate can't pay a new party.
+- **Fixed referral terms:** a referrer can't be added or changed later.
+- **The subscriber is unaffected:** fees are split out of the billed amount, which is bounded by the `maxAmountPerCycle` the subscriber signed.
+- **Transparent:** every bill emits its full split (`Amounts`), so merchants can reconcile each payment.
+
+The residual risk: within those caps, a compromised or malicious operator could shift part of each bill from the merchant to the fee recipients. Merchants trust QBitFlow for this (`SPEC.md` §0.1, `PARITY.md` P-61).
+
 ### 4. Session signer is tracked only via the event log
 The current `sessionSigner` is committed in the digest, not stored as a field. Rotation rewrites the digest; off-chain readers reconstruct the active signer from `SubscriptionCreated` + `SessionSignerRotated` events. `MerchantX402` simply puts the merchant's key in that slot, so the same machinery covers merchant-attested PAYG.
 
@@ -260,7 +269,7 @@ Owner rotation and cosigner rotation both require `onlyOwner` **and** a fresh co
 
 ### Consent Integrity (EIP-712 digest)
 - `EIP712("QBitFlow", "1")` domain. Typehashes: `createSubscription`, `cancelSubscription`, `updateMaxAmountPerCycle`, `updateOwner`, `updateCosigner`, `rotateSessionSigner`, `processPayment` (native), `BatchAttestation` (atomic settle), plus the `TokenPayment` Permit2 witness.
-- The stored `digest` commits all consent-bearing fields including `maxAmountPerCycle`; any drift reverts (`InvalidSignature` / `InvalidSigner`).
+- The stored `digest` commits the subscription terms the user signed, including `maxAmountPerCycle`; any drift reverts (`InvalidSignature` / `InvalidSigner`). Platform and organization fee rates are per-bill operator inputs within the on-chain caps (see Key Design Decision 3).
 - EIP-1271 supported via `SignatureChecker` (smart-contract wallets can subscribe).
 
 ### Replay & Nonce Discipline
